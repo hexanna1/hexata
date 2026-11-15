@@ -27,6 +27,7 @@ from gui.render import GuiRenderer
 
 logger = logging.getLogger(__name__)
 GAME_TYPES = tuple(GameType)
+FRAME_RATE = 60
 SPEED_HALF_LIFE_SECONDS = 1.0
 SPEED_DISPLAY_INTERVAL_SECONDS = 0.5
 
@@ -598,25 +599,35 @@ def run_gui(
             ui.drag_last_cell = None
             ui.drag_start_candidates = None
 
-    def handle_mouse_motion(ev: pygame.event.Event, ui: UiState) -> None:
+    def candidate_drag_cell(ev: pygame.event.Event, ui: UiState) -> Optional[Tuple[int, int]]:
+        if not ui.drag_select or not ev.buttons[2]:
+            return None
         mx, my = renderer.window_to_surface_pos(ev.pos)
         hover_cell = renderer.pixel_to_cell(mx, my)
-        if not ui.drag_select or not ev.buttons[2]:
-            return
         if hover_cell is None or hover_cell == ui.drag_last_cell:
-            return
-        col, row = hover_cell
-        start = ui.drag_start_candidates or set()
-        if (col, row) in start:
-            core.remove_candidate(col, row)
-        else:
-            core.add_candidate(col, row)
+            return None
         ui.drag_added = True
         ui.drag_last_cell = hover_cell
+        return hover_cell
 
     def handle_events(ui: UiState) -> None:
         nonlocal running
+        drag_cells: set[Tuple[int, int]] = set()
+
+        def apply_drag() -> None:
+            if drag_cells:
+                start = ui.drag_start_candidates or set()
+                core.update_candidates(add=drag_cells - start, remove=drag_cells & start)
+                drag_cells.clear()
+
         for ev in pygame.event.get():
+            if ev.type == pygame.MOUSEMOTION:
+                cell = candidate_drag_cell(ev, ui)
+                if cell is not None:
+                    drag_cells.add(cell)
+                continue
+            # Process candidate changes before an event can read or modify the position.
+            apply_drag()
             if ev.type == pygame.QUIT:
                 running = False
             elif ev.type == pygame.KEYDOWN:
@@ -625,8 +636,6 @@ def run_gui(
                 handle_mouse_down(ev, ui)
             elif ev.type == pygame.MOUSEBUTTONUP:
                 handle_mouse_up(ev, ui)
-            elif ev.type == pygame.MOUSEMOTION:
-                handle_mouse_motion(ev, ui)
             elif ev.type == pygame.MOUSEWHEEL:
                 if ev.y > 0:
                     core.step_back_n(ev.y)
@@ -634,10 +643,9 @@ def run_gui(
                     core.step_forward_n(-ev.y)
             elif ev.type == pygame.VIDEORESIZE:
                 renderer.apply_window_size(ev.w, ev.h)
+        apply_drag()
 
     def update_frame_state(now: float, ui: UiState) -> Tuple[bool, bool, AnalysisSnapshot]:
-        # Snapshot live analysis for this position so undo/redo can instantly display cached overlays.
-        core.tick(now)
         pressed = pygame.key.get_pressed()
         show_prior = bool(pressed[pygame.K_t])
         mods = pygame.key.get_mods()
@@ -663,13 +671,19 @@ def run_gui(
     )
     try:
         while running:
+            frame_started_at = time.monotonic()
             handle_events(ui)
+            if not running:
+                break
+            core.tick(time.monotonic())
+            # Finish advancing before drawing so clicks match the displayed position.
+            core.advance_fast_batch_until(frame_started_at + 1 / FRAME_RATE)
             now = time.monotonic()
             show_prior, show_coords, analysis = update_frame_state(now, ui)
             hover_cell = current_hover_cell()
             renderer.draw_frame(ui, hover_cell, show_prior, show_coords, analysis)
             pygame.display.flip()
-            clock.tick(60)
+            clock.tick(FRAME_RATE)
     finally:
         pygame.quit()
         core.engine.close()

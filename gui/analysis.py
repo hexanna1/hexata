@@ -1,19 +1,23 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import struct
+import time
 from dataclasses import dataclass, replace
-from typing import List, Optional, Sequence, Tuple
+from typing import Iterable, List, Optional, Sequence, Tuple
 
 from board import Move, MoveKind, Side, coord_to_human
 from engine import (
     AnalysisMove,
+    RawNNError,
     engine_swap_transform_active,
     map_coords_to_engine as map_engine_coords,
     map_side_to_engine as map_engine_side,
 )
 from gui.state import BatchKind, BatchRun
 
+logger = logging.getLogger(__name__)
 SLOW_BATCH_SECONDS_PER_POS = 3.0
 
 
@@ -270,7 +274,9 @@ class GuiCoreAnalysisMixin:
         if abs(self.session.analysis.wide_root_noise - value) < 1e-9:
             return
         self.session.analysis.wide_root_noise = value
-        self.lifecycle.restart()
+        mode = self.session.analysis.mode
+        if not isinstance(mode, BatchRun) or mode.kind != BatchKind.RAW_NN:
+            self.lifecycle.restart()
 
     # -------------------- analysis queries --------------------
     def build_analysis_snapshot(self) -> AnalysisSnapshot:
@@ -317,6 +323,20 @@ class GuiCoreAnalysisMixin:
     def cancel_batch_analysis(self) -> None:
         self.lifecycle.resume_live()
 
+    def advance_fast_batch_until(self, deadline: float) -> None:
+        while (
+            isinstance(run := self.session.analysis.mode, BatchRun)
+            and run.kind == BatchKind.RAW_NN
+            and run.raw_pending
+        ):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self.engine.wait_for_raw_nn(remaining):
+                return
+            now = time.monotonic()
+            if now >= deadline:
+                return
+            self.step_batch_analysis(now)
+
     def step_batch_analysis(self, now: float) -> None:
         run = self.session.analysis.mode
         if not isinstance(run, BatchRun):
@@ -340,17 +360,23 @@ class GuiCoreAnalysisMixin:
         )
 
     def _step_batch_raw_nn(self, run: BatchRun) -> None:
-        done, raw = self.lifecycle.poll_raw_nn(run)
-        if not done:
-            return
-        if raw is None or raw.white_win is None:
+        try:
+            done, raw = self.lifecycle.poll_raw_nn(run)
+            if not done:
+                return
+            if raw is None or raw.white_win is None:
+                raise RawNNError("Missing win probability")
+        except RawNNError as exc:
+            logger.warning("Fast batch analysis failed: %s", exc)
+            self.finish_batch_analysis()
             return
         if self.map_side_to_engine(Side.BLUE) == Side.BLUE:
             blue_win = raw.white_win
         else:
             blue_win = 1.0 - raw.white_win
         self._cache_root_eval(blue_win)
-        self._advance_batch_position()
+        if self._advance_batch_position(run):
+            self.lifecycle.start_raw_nn(run)
 
     def _step_batch_timed(self, run: BatchRun, now: float) -> None:
         live = self.get_engine_analysis()
@@ -362,30 +388,50 @@ class GuiCoreAnalysisMixin:
         if now - run.first_update_at < SLOW_BATCH_SECONDS_PER_POS:
             return
         self.maybe_update_analysis_cache()
-        self._advance_batch_position()
+        self._advance_batch_position(run)
 
-    def _advance_batch_position(self) -> None:
-        run = self.session.analysis.mode
-        if not isinstance(run, BatchRun):
-            return
+    def _advance_batch_position(self, run: BatchRun) -> bool:
         next_ply = self.current_ply()
         if next_ply >= len(run.line):
             self.finish_batch_analysis()
-            return
+            return False
         mv = run.line[next_ply]
         target = self.session.tree.find_child(self.session.tree.cursor, mv)
         if target is None:
             self.cancel_batch_analysis()
-            return
+            return False
         with self.lifecycle.position_change(batch=True):
             self._install_position(self.session.tree, cursor=target)
+        return True
 
     # -------------------- candidate analysis --------------------
     def add_candidate(self, col: int, row: int) -> None:
-        self._update_candidate_selection((col, row), selected=True)
+        self.update_candidates(add=((col, row),))
 
     def remove_candidate(self, col: int, row: int) -> None:
-        self._update_candidate_selection((col, row), selected=False)
+        self.update_candidates(remove=((col, row),))
+
+    def update_candidates(
+        self,
+        *,
+        add: Iterable[Tuple[int, int]] = (),
+        remove: Iterable[Tuple[int, int]] = (),
+    ) -> None:
+        selection = self.session.analysis.candidate_selection
+        if self.session.analysis.enabled and not self.is_batch_analysis_active():
+            self.maybe_update_analysis_cache()
+        additions = {cell for cell in add if self.board.is_empty(*cell)} - selection.candidates
+        removals = selection.candidates.intersection(remove)
+        if not additions and not removals:
+            return
+        selection.candidates.difference_update(removals)
+        selection.candidates.update(additions)
+        if selection.candidates:
+            self._ensure_candidate_root()
+        else:
+            self._clear_candidate_selection()
+        if additions or not self.is_batch_analysis_active():
+            self.lifecycle.candidates_changed()
 
     def clear_candidates(self) -> None:
         had_candidates = bool(self.session.analysis.candidate_selection.candidates)
@@ -444,26 +490,6 @@ class GuiCoreAnalysisMixin:
         selection = self.session.analysis.candidate_selection
         if selection.candidates and selection.root_key is None:
             selection.root_key = self.cache_key()
-
-    def _update_candidate_selection(self, key: Tuple[int, int], *, selected: bool) -> bool:
-        selection = self.session.analysis.candidate_selection
-        if self.session.analysis.enabled and not self.is_batch_analysis_active():
-            self.maybe_update_analysis_cache()
-        if selected:
-            if not self.board.is_empty(*key) or key in selection.candidates:
-                return False
-            selection.candidates.add(key)
-            self._ensure_candidate_root()
-            self.lifecycle.candidates_changed()
-            return True
-        if key not in selection.candidates:
-            return False
-        selection.candidates.remove(key)
-        if not selection.candidates:
-            self._clear_candidate_selection()
-        if not self.is_batch_analysis_active():
-            self.lifecycle.candidates_changed()
-        return True
 
     def _invalidate_candidate_root(self) -> bool:
         selection = self.session.analysis.candidate_selection

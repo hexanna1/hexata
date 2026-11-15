@@ -1,7 +1,8 @@
 import io
+import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import cli
 from board import GameType, Side
@@ -28,12 +29,7 @@ class CliTests(unittest.TestCase):
             )
 
     def test_run_cli_match_search_mode_uses_top_child_eval_for_resignation(self):
-        engine_a = SimpleNamespace(
-            clear_board=Mock(), clear_cache=Mock(), kata_set_param=Mock(), play=Mock(), close=Mock()
-        )
-        engine_b = SimpleNamespace(
-            clear_board=Mock(), clear_cache=Mock(), kata_set_param=Mock(), play=Mock(), close=Mock()
-        )
+        engine_a, engine_b = Mock(), Mock()
         args = SimpleNamespace(
             cli_cmd="match",
             engine_a="main",
@@ -60,6 +56,12 @@ class CliTests(unittest.TestCase):
         self.assertEqual(run_search.call_count, 2)
         self.assertEqual(run_search.call_args_list[0].args[2], 1.0)
         self.assertEqual(run_search.call_args_list[1].args[2], 1.0)
+        play_opening = call.play(Side.RED, 1, 1)
+        for engine in (engine_a, engine_b):
+            self.assertEqual(
+                [c for c in engine.method_calls if c[0] in {"play", "clear_board", "clear_cache"}],
+                [play_opening, call.clear_board(), call.clear_cache(), play_opening],
+            )
         self.assertEqual(
             [(call.args[0]["match"]["winner"], call.args[0]["match"]["result"]) for call in emit.call_args_list],
             [("main", "blue_resigned"), ("alt", "blue_resigned")],
@@ -68,6 +70,29 @@ class CliTests(unittest.TestCase):
         self.assertEqual(game0["error"], None)
         self.assertIn("meta", game0)
         self.assertEqual(game0["match"]["plies"], [{"ply": 1, "side": "red", "played": "a1"}])
+
+    def test_batch_matches_out_of_order_turns_across_swap_and_pass(self):
+        args = SimpleNamespace(cli_cmd="batch", position=["5,b1,:s:pc1"], visits=None)
+        replies = [
+            {"id": "0", "turnNumber": turn, "rootInfo": {"winrate": turn / 10}, "policy": [0.0] * 26}
+            for turn in (3, 1, 2)
+        ]
+        proc = SimpleNamespace(stdout="\n".join(map(json.dumps, replies)), returncode=0)
+        with patch("cli.subprocess.run", return_value=proc) as run, patch("cli._emit") as emit:
+            self.assertEqual(cli.run_cli(args, engine_cmd=["katahex", "gtp"]), 0)
+
+        request, = map(json.loads, run.call_args.kwargs["input"].splitlines())
+        self.assertEqual(request["moves"], [["B", "(3,1)"], ["W", "pass"], ["B", "(3,5)"]])
+        self.assertEqual(request["analyzeTurns"], [1, 2, 3])
+        batch = emit.call_args.args[0]["batch"]
+        opening, swap, *analyzed = batch["plies"]
+        self.assertNotIn("analyze", opening)
+        self.assertNotIn("analyze", swap)
+        self.assertEqual(
+            [row["analyze"]["root_eval"]["red_winrate"] for row in [*analyzed, batch["final"]]],
+            [0.9, 0.8, 0.7],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

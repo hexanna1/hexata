@@ -38,6 +38,7 @@ STARTUP_TIMEOUT_SECONDS = 30.0
 POLL_SECONDS = 0.02
 _FILTER_MOVE_RE = re.compile(r"[a-z]+[0-9]+")
 _ANALYSIS_CONCURRENCY = 64
+_AnalysisJob = tuple[dict, dict, Board, bool, Optional[int]]
 
 
 def _emit(payload: dict) -> None:
@@ -394,10 +395,11 @@ def _run_match_game(
 ) -> Optional[str]:
     started_at = time.monotonic()
     board = Board(args.size, game_type)
-    engine_a.clear_board()
-    engine_b.clear_board()
-    engine_a.clear_cache()
-    engine_b.clear_cache()
+    if game_index > 1:
+        engine_a.clear_board()
+        engine_b.clear_board()
+        engine_a.clear_cache()
+        engine_b.clear_cache()
     red_engine, blue_engine = (
         (engine_a, engine_b) if engine_a_is_red else (engine_b, engine_a)
     )
@@ -806,7 +808,7 @@ def _run_analysis_subcommand(
     *,
     engine_cmd: list[str],
     raw_nn: bool,
-) -> tuple[dict[str, dict], int, bool]:
+) -> tuple[dict[tuple[str, Optional[int]], dict], int, bool]:
     started_at = time.monotonic()
     proc = subprocess.run(
         _analysis_engine_command(engine_cmd, raw_nn=raw_nn),
@@ -816,14 +818,18 @@ def _run_analysis_subcommand(
         text=True,
     )
     elapsed_ms = int(round((time.monotonic() - started_at) * 1000))
-    responses: dict[str, dict] = {}
+    responses: dict[tuple[str, Optional[int]], dict] = {}
     for line in proc.stdout.splitlines():
         try:
             response = json.loads(line)
         except json.JSONDecodeError:
             continue
         if isinstance(response, dict) and isinstance(response.get("id"), str):
-            responses[response["id"]] = response
+            turn = response.get("turnNumber")
+            if isinstance(turn, int):
+                responses[response["id"], turn] = response
+            elif response.get("error"):
+                responses[response["id"], None] = response
     return responses, elapsed_ms, proc.returncode != 0
 
 
@@ -857,7 +863,7 @@ def _analysis_payload_from_response(
 
 def _resolve_analysis_jobs(
     requests: list[dict],
-    jobs: dict[str, tuple[dict, dict, Board, bool, Optional[int]]],
+    jobs: dict[tuple[str, int], _AnalysisJob],
     *,
     engine_cmd: list[str],
     visits: Optional[int],
@@ -867,8 +873,8 @@ def _resolve_analysis_jobs(
         engine_cmd=engine_cmd,
         raw_nn=visits is None,
     )
-    for request_id, (record, target, board, swap_transform, top_n) in jobs.items():
-        response = responses.get(request_id)
+    for (request_id, turn), (record, target, board, swap_transform, top_n) in jobs.items():
+        response = responses.get((request_id, turn), responses.get((request_id, None)))
         try:
             if response is None:
                 raise ValueError("Engine exited before analysis completed")
@@ -904,7 +910,7 @@ def _run_analyze_positions(
 ) -> int:
     records: list[dict] = []
     requests: list[dict] = []
-    jobs: dict[str, tuple[dict, dict, Board, bool, Optional[int]]] = {}
+    jobs: dict[tuple[str, int], _AnalysisJob] = {}
     for index, position_spec in enumerate(_iter_cli_positions(args.position)):
         position = position_spec.rsplit("::", 1)[0]
         position_started_at = time.monotonic()
@@ -939,7 +945,7 @@ def _run_analyze_positions(
         record = {"hexworld": canonical_url, "ok": False, "error": None}
         records.append(record)
         requests.append(request)
-        jobs[request_id] = (record, record, board, swap_transform, args.top_n)
+        jobs[request_id, len(request["moves"])] = (record, record, board, swap_transform, args.top_n)
 
     if not requests:
         return _emit_analysis_records(records, 0, False)
@@ -964,7 +970,7 @@ def _run_batch_positions(
 ) -> int:
     records: list[dict] = []
     requests: list[dict] = []
-    jobs: dict[str, tuple[dict, dict, Board, bool, Optional[int]]] = {}
+    jobs: dict[tuple[str, int], _AnalysisJob] = {}
 
     for position_input in _iter_cli_positions(args.position):
         position_started_at = time.monotonic()
@@ -988,25 +994,19 @@ def _run_batch_positions(
                 batch["result"] = result
             record.update(hexworld=canonical_url, batch=batch)
 
-            def add_analysis(target: dict) -> None:
-                request_id = str(len(requests))
-                snapshot = board.copy()
-                request, swap_transform = _analysis_request(
-                    snapshot,
-                    request_id=request_id,
-                    visits=args.visits,
-                )
-                requests.append(request)
-                jobs[request_id] = (record, target, snapshot, swap_transform, None)
-
+            turns: dict[int, tuple[dict, Board]] = {}
+            engine_turn = 0
             for ply, move in enumerate(all_moves, start=1):
                 row = {
                     "ply": ply,
                     "side": _side_to_text(move.side),
                     "played": _move_to_text(move),
                 }
-                if ply != 1 and move.kind != MoveKind.SWAP:
-                    add_analysis(row)
+                # Skip the pre-swap position so all analyzed turns use the same projection.
+                if move.kind != MoveKind.SWAP:
+                    if ply != 1:
+                        turns[engine_turn] = (row, board.copy())
+                    engine_turn += 1
                 plies.append(row)
                 if not board.apply_move(move):
                     raise AssertionError("Validated batch move became illegal")
@@ -1014,7 +1014,13 @@ def _run_batch_positions(
             final_side = Side.RED if len(all_moves) % 2 == 0 else Side.BLUE
             final = {"side": _side_to_text(final_side)}
             batch["final"] = final
-            add_analysis(final)
+            turns[engine_turn] = (final, board)
+            request_id = str(len(requests))
+            request, swap_transform = _analysis_request(board, request_id=request_id, visits=args.visits)
+            request["analyzeTurns"] = list(turns)
+            requests.append(request)
+            for turn, (target, snapshot) in turns.items():
+                jobs[request_id, turn] = (record, target, snapshot, swap_transform, None)
         except ValueError as exc:
             record["error"] = str(exc)
             record["meta"] = {

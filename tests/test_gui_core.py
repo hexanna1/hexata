@@ -58,6 +58,7 @@ class FakeEngine:
 
     def set_board_size(self, n):
         self.board_n = n
+        self.played = []
         self.calls.append(("set_board_size", n))
 
     def get_analysis(self):
@@ -441,23 +442,19 @@ class GuiCoreTests(unittest.TestCase):
             self._assert_tree_state(core, history=[(1, 1)], future=[(2, 1)])
             self.assertIn(("undo",), self._new_calls(engine, before))
 
-    def test_rebuild_engine_from_applied_history(self):
+    def test_deep_rewind_replays_retained_moves_including_pass(self):
         core, engine = self._mk_core()
-        board = core.board
+        core.try_play_move(1, 1)
+        core.try_pass_move()
+        core.try_play_moves([(2, 1), (3, 1), (4, 1)])
+        engine.calls.clear()
 
-        board.place(Side.RED, 1, 1)
-        board.place(Side.BLUE, 2, 1)
-        board.pass_move(Side.RED)
+        self.assertTrue(core.step_back_n(3))
 
-        core.lifecycle.rebuild_position()
-
-        expected = [
-            ("clear_board",),
-            ("play", Side.RED, 1, 1),
-            ("play", Side.BLUE, 2, 1),
-            ("play", Side.RED, None, None),
-        ]
-        self.assertEqual(engine.calls, expected)
+        self.assertEqual(engine.played, [(Side.RED, 1, 1), (Side.BLUE, None, None)])
+        self.assertEqual(engine.calls.count(("clear_board",)), 1)
+        self.assertNotIn(("undo",), engine.calls)
+        self.assertEqual(engine.calls[-1], ("stop_analysis",))
 
     def test_replace_engine_reconciles_position_and_analysis(self):
         core, old_engine = self._mk_core()
@@ -480,8 +477,9 @@ class GuiCoreTests(unittest.TestCase):
 
     def test_replace_engine_failure_restores_old_engine(self):
         core, old_engine = self._mk_core()
+        core.try_play_move(1, 1)
         new_engine = FakeEngine()
-        new_engine.clear_board = mock.Mock(side_effect=RuntimeError("failed"))
+        new_engine.play = mock.Mock(side_effect=RuntimeError("failed"))
         new_engine.close = mock.Mock()
 
         self.assertFalse(core.replace_engine(new_engine))
@@ -520,13 +518,7 @@ class GuiCoreTests(unittest.TestCase):
         self.assertFalse(core.session.analysis.cache)
         self.assertFalse(core.session.analysis.root_eval_cache)
         self.assertFalse(core.session.edit_undo)
-        old_calls = old_engine.calls[old_call_count:]
-        self.assertTrue(
-            all(call[0] in {"stop_analysis", "clear_analysis", "close"} for call in old_calls)
-        )
-        self.assertEqual(old_calls.count(("stop_analysis",)), 1)
-        self.assertEqual(old_calls.count(("close",)), 1)
-        self.assertLess(old_calls.index(("stop_analysis",)), old_calls.index(("close",)))
+        self.assertEqual(old_engine.calls[old_call_count:], [("close",)])
         self.assertEqual(new_engine.played, [])
         self.assertNotIn(("undo",), new_engine.calls)
         self.assertNotIn(("close",), new_engine.calls)
@@ -609,21 +601,19 @@ class GuiCoreTests(unittest.TestCase):
 
         self.assertTrue(core.try_play_move(1, 1))
 
-        stop = self._index_of(engine.calls, lambda call: call[0] == "stop_analysis")
+        clear = self._index_of(engine.calls, lambda call: call[0] == "clear_analysis")
         play = self._index_of(engine.calls, lambda call: call == ("play", Side.RED, 1, 1))
         restart = self._index_of(
             engine.calls,
             lambda call: call == ("start_analysis", Side.BLUE, core.analyze_interval_cs),
         )
-        self.assertLess(stop, play)
+        self.assertLess(clear, play)
         self.assertLess(play, restart)
-        clears = [i for i, call in enumerate(engine.calls) if call[0] == "clear_analysis"]
-        self.assertTrue(any(stop < clear < restart for clear in clears))
         self.assertNotIn(("undo",), engine.calls)
         self.assertNotIn(("close",), engine.calls)
         self.assertNotIn(("clear_board",), engine.calls)
         self.assertFalse(any(call[0] == "set_board_size" for call in engine.calls))
-        self.assertEqual(sum(call[0] == "stop_analysis" for call in engine.calls), 1)
+        self.assertNotIn(("stop_analysis",), engine.calls)
         self.assertEqual(sum(call[0] == "play" for call in engine.calls), 1)
         self.assertEqual(sum(call[0] == "start_analysis" for call in engine.calls), 1)
 
@@ -758,8 +748,11 @@ class GuiCoreTests(unittest.TestCase):
         self.assertEqual(labels, ["c2", "swap", "e4"])
 
     def test_try_swap_move_prefers_redo_swap_over_new_swap(self):
-        core, _engine = self._mk_core()
+        core, engine = self._mk_core()
         self._seed_swap_line(core, tail=[(5, 4)], rewind=2)
+        core.set_analysis_enabled(True)
+        engine.analysis = [AnalysisMove("a4", 0, 1, 4, 0.6, 1, None, None)]
+        engine.calls.clear()
 
         did = core.try_swap_move()
 
@@ -767,6 +760,8 @@ class GuiCoreTests(unittest.TestCase):
         self.assertEqual([mv.kind for mv in core.board.history], [MoveKind.PLACE, MoveKind.SWAP])
         self.assertEqual(self._history_coords(core), [(2, 3), None])
         self.assertEqual(self._future_coords(core), [(5, 4)])
+        self.assertEqual(engine.calls, [])
+        self.assertEqual(core.build_analysis_snapshot().top_move, ((4, 1), 1))
 
     def test_undo_redo_restore_handles_swap_history(self):
         core, _engine = self._mk_core()
@@ -1324,21 +1319,19 @@ class GuiCoreTests(unittest.TestCase):
         cached = core.session.analysis.cache[key]
         self.assertEqual((cached[1].winrate, cached[1].visits), (0.45, 50))
 
-    def test_fast_batch_actions_do_not_start_live_analysis(self):
-        for label, action in (
-            ("clear_analysis_caches", lambda core: core.clear_analysis_caches()),
-            ("set_awrn", lambda core: core.set_analysis_wide_root_noise(0.10)),
-        ):
-            with self.subTest(case=label):
-                core, engine = self._mk_core()
-                core.start_batch_analysis(fast=True)
-                before = len(engine.calls)
+    def test_fast_batch_noise_change_keeps_pending_request(self):
+        engine = RawCaptureBlockingEngine()
+        core = GuiCore(Board(5), engine)
+        core.start_batch_analysis(fast=True)
+        core.tick(0.0)
+        before = len(engine.calls)
 
-                action(core)
-                new_calls = self._new_calls(engine, before)
+        core.set_analysis_wide_root_noise(0.10)
 
-                self.assertTrue(core.is_batch_analysis_active())
-                self.assertEqual(sum(1 for call in new_calls if call[0] == "start_analysis"), 0)
+        self.assertTrue(core.is_batch_analysis_active())
+        self.assertEqual(core.session.analysis.wide_root_noise, 0.10)
+        self.assertTrue(engine.raw_capture_pending)
+        self.assertEqual(self._new_calls(engine, before), [])
 
     def test_slow_batch_actions_reset_position_timer(self):
         for label, action in (
@@ -1370,20 +1363,22 @@ class GuiCoreTests(unittest.TestCase):
                 self._assert_tree_state(core, history=[(1, 1)], future=[(2, 1)], variations=[(3, 1)])
                 self._assert_failed_load_preserves_state(core, engine, getattr(core, method), text)
 
-    def test_apply_pending_size_clears_engine_board_after_nonempty_position(self):
-        core, engine = self._mk_core()
+    def test_apply_pending_size_clears_only_a_dirty_engine_board(self):
+        for dirty in (False, True):
+            with self.subTest(dirty=dirty):
+                core, engine = self._mk_core()
+                if dirty:
+                    self._play_two_moves(core)
+                engine.calls.clear()
+                core.session.pending_size = 6
 
-        core.try_play_move(1, 1)
-        core.try_play_move(2, 1)
-
-        engine.calls.clear()
-        core.session.pending_size = 6
-
-        self.assertTrue(core.apply_pending_size())
-        self.assertEqual(core.board.n, 6)
-        self.assertEqual(core.board.history, [])
-        self.assertEqual(core.current_path_moves(), [])
-        self.assertEqual(engine.calls, [("set_board_size", 6), ("clear_board",), ("clear_analysis",)])
+                self.assertTrue(core.apply_pending_size())
+                self.assertEqual(core.board.n, 6)
+                self.assertEqual(core.board.history, [])
+                self.assertEqual(core.current_path_moves(), [])
+                self.assertEqual(engine.played, [])
+                expected = [("set_board_size", 6), ("clear_board",)] if dirty else [("set_board_size", 6)]
+                self.assertEqual(engine.calls, expected)
 
     def test_analysis_snapshot_preference(self):
         core, engine = self._mk_core()
@@ -1685,21 +1680,7 @@ class GuiCoreTests(unittest.TestCase):
             self.assertTrue(core.session.analysis.enabled)
             self.assertEqual(core.session.analysis.candidate_selection.candidates, set())
             self.assertFalse(core.is_batch_analysis_active())
-            self.assertTrue(any(call[0] == "start_analysis" for call in new_calls))
-
-        with self.subTest(case="play move clears candidate filter before playing real move"):
-            core, engine = self._mk_core()
-            self._start_candidate_filter(core, 1, 1)
-
-            before = len(engine.calls)
-            core.try_play_move(2, 2)
-            new_calls = self._new_calls(engine, before)
-            stop_idx = self._index_of(new_calls, lambda call: call[0] == "stop_analysis")
-            play_idx = self._index_of(
-                new_calls,
-                lambda call: call[0] == "play" and call[1] == Side.RED and call[2:] == (2, 2),
-            )
-            self.assertLess(stop_idx, play_idx)
+            self.assertIn(("start_analysis", Side.BLUE, core.analyze_interval_cs), new_calls)
 
     def test_candidates_use_root_allow_filter(self):
         core, engine = self._mk_core()
@@ -1714,13 +1695,14 @@ class GuiCoreTests(unittest.TestCase):
             engine.analysis.clear()
 
         engine.clear_analysis = clear_analysis_realistic
-        core.add_candidate(1, 1)
-        core.add_candidate(2, 1)
+        core.update_candidates(add=((1, 1), (2, 1)))
 
         self.assertNotIn(("play", Side.RED, 1, 1), engine.calls)
         filter_calls = [call for call in engine.calls if call[0] == "start_analysis" and len(call) == 4]
-        self.assertEqual(filter_calls[-1][1], Side.RED)
-        self.assertEqual(filter_calls[-1][3], ((Side.RED, [(1, 1), (2, 1)]),))
+        self.assertEqual(
+            filter_calls,
+            [("start_analysis", Side.RED, core.analyze_interval_cs, ((Side.RED, [(1, 1), (2, 1)]),))],
+        )
         self.assertEqual(core.build_analysis_snapshot().top_move, (None, 0))
 
         pv = ((1, 1), (3, 1))
@@ -1762,7 +1744,7 @@ class GuiCoreTests(unittest.TestCase):
         before = len(engine.calls)
         core.delete_tail()
         new_calls = self._new_calls(engine, before)
-        self.assertEqual(new_calls.count(("undo",)), 1)
+        self.assertEqual(new_calls.count(("clear_board",)), 1)
 
     def test_removing_last_candidate_resumes_live_analysis(self):
         core, engine = self._mk_core()

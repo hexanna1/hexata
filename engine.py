@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import suppress
 import re
 import sys
 import threading
@@ -8,6 +9,7 @@ import subprocess
 import math
 import time
 from dataclasses import dataclass
+from itertools import count
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from board import GameType, Move, MoveKind, Side, coord_to_human, human_letters_to_col
@@ -189,6 +191,10 @@ class RawNNResult:
     policy_pass: Optional[float]
 
 
+class RawNNError(RuntimeError):
+    pass
+
+
 def parse_kata_analyze_line(
     line: str,
     board_n: int,
@@ -286,24 +292,29 @@ def _pump(stream, cb: Optional[Callable[[str], None]] = None) -> None:
             cb(line)
 
 
-def send_line(p: subprocess.Popen, s: str, hook: Optional[Callable[[str], None]] = None) -> None:
+def send_line(p: subprocess.Popen, s: str, hook: Optional[Callable[[str], None]] = None) -> bool:
     if p.stdin is None:
-        return
+        return False
     try:
         p.stdin.write(s + "\n")
         p.stdin.flush()
         if hook:
             hook(s)
+    except BrokenPipeError:
+        with suppress(BrokenPipeError):
+            p.stdin.close()
+        return False
     except Exception:
-        pass
+        return False
+    return True
 
 
 @dataclass(slots=True)
 class _RawNNCapture:
     request_id: int
     lines: List[str]
-    started: bool = False
     done: bool = False
+    error: Optional[str] = None
 
 
 class KataHexEngine:
@@ -324,6 +335,7 @@ class KataHexEngine:
         self._analysis_mute_until_sync = False
         self._analysis_active = False
         self._analysis_id = 0
+        self._request_ids = count(1)
         self._param_cache: Dict[str, Union[str, float, int]] = {}
         self._io_lock = threading.Lock()
         self._io_log: List[Tuple[str, str, int]] = []
@@ -332,8 +344,9 @@ class KataHexEngine:
         self._engine_echo = engine_echo
         self._suppress_stderr = suppress_stderr
         self._reply_lock = threading.Lock()
-        self._raw_nn_id = 0
         self._raw_nn_capture: Optional[_RawNNCapture] = None
+        self._raw_nn_ready = threading.Event()
+        self._stdout_closed = threading.Event()
 
         def on_line(line: str):
             with self._lock:
@@ -350,6 +363,17 @@ class KataHexEngine:
                     self._by_move = {r.move: r for r in recs}
                     self._analysis_reported_at = time.monotonic()
 
+        sized_at_launch = (
+            cmd[1:2] == ["gtp"]
+            and {"-config", "-model"}.issubset(cmd)
+            and {"--", "-ignore_rest"}.isdisjoint(cmd)
+        )
+        if sized_at_launch:
+            cmd = [
+                *cmd,
+                "-override-config",
+                f"defaultBoardXSize={board_size},defaultBoardYSize={board_size}",
+            ]
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -366,37 +390,40 @@ class KataHexEngine:
                 return
             on_line(line)
 
-        threading.Thread(
-            target=_pump,
-            args=(self.proc.stdout, on_stdout_line),
-            daemon=True,
-        ).start()
+        def pump_stdout() -> None:
+            try:
+                _pump(self.proc.stdout, on_stdout_line)
+            finally:
+                self._stdout_closed.set()
+                self._raw_nn_ready.set()
+
+        threading.Thread(target=pump_stdout, daemon=True).start()
         if self.proc.stderr is not None:
             threading.Thread(target=_pump, args=(self.proc.stderr, self._on_stderr_line), daemon=True).start()
 
+        # The wire command also sizes launchers that ignore config overrides.
         self.set_board_size(board_size)
-        self.clear_board()
+        if not sized_at_launch:
+            self.clear_board()
         self._check_startup_health()
 
     def set_board_size(self, n: int) -> None:
         self.board_n = n
-        self._reset_analysis_sync()
         self.clear_analysis()
         self._send(f"boardsize {n}")
 
     def clear_board(self) -> None:
-        self._reset_analysis_sync()
         self.clear_analysis()
         self._send("clear_board")
 
     def clear_analysis(self) -> None:
         with self._lock:
+            self._analysis_mute_until_sync = False
             self._analysis_active = False
             self._by_move.clear()
             self._analysis_reported_at = None
 
     def clear_cache(self) -> None:
-        self._reset_analysis_sync()
         self.clear_analysis()
         self._send("clear_cache")
 
@@ -447,8 +474,7 @@ class KataHexEngine:
                 parts.extend(["allow", self._engine_side(side), ",".join(tokens), "1"])
         # Arm the reader before sending: the engine may acknowledge immediately.
         with self._lock:
-            self._analysis_id += 1
-            analysis_id = self._analysis_id
+            self._analysis_id = analysis_id = next(self._request_ids)
             self._analysis_active = True
             self._analysis_mute_until_sync = True
         self._send(f"{analysis_id} " + " ".join(parts))
@@ -468,61 +494,64 @@ class KataHexEngine:
         # KataHex implicitly stops live analysis when running kata-raw-nn, so callers
         # do not need to send an explicit stop first; reset our local analysis state
         # and switch to the raw-NN reply capture path here.
-        self._reset_analysis_sync()
         self.clear_analysis()
         with self._reply_lock:
             cap = self._raw_nn_capture
             if cap is not None and not cap.done:
                 return False
-            self._raw_nn_id += 1
-            cap = _RawNNCapture(request_id=self._raw_nn_id, lines=[])
+            cap = _RawNNCapture(request_id=next(self._request_ids), lines=[])
             self._raw_nn_capture = cap
-        self._send(f"{cap.request_id} kata-raw-nn {symmetry}")
+            self._raw_nn_ready.clear()
+        if not self._send(f"{cap.request_id} kata-raw-nn {symmetry}"):
+            with self._reply_lock:
+                cap.error = "Could not send raw NN request"
+                cap.done = True
+                self._raw_nn_ready.set()
         return True
+
+    def wait_for_raw_nn(self, timeout: float) -> bool:
+        return self._raw_nn_ready.wait(timeout)
 
     def poll_kata_raw_nn(self) -> Tuple[bool, Optional[RawNNResult]]:
         with self._reply_lock:
             cap = self._raw_nn_capture
             if cap is None:
                 return (True, None)
-            if not cap.done:
+            if not cap.done and not self._stdout_closed.is_set():
                 return (False, None)
             self._raw_nn_capture = None
-            block = "".join(cap.lines) if cap.lines else None
-        if block is None:
-            return (True, None)
-        return (True, parse_kata_raw_nn_block(block))
-
-    def _reset_analysis_sync(self) -> None:
-        with self._lock:
-            self._analysis_mute_until_sync = False
-            self._analysis_active = False
+        if cap.error is not None:
+            raise RawNNError(cap.error)
+        if not cap.done:
+            raise RawNNError("Engine output closed during raw NN request")
+        return (True, parse_kata_raw_nn_block("".join(cap.lines)))
 
     def cancel_reply_capture(self) -> None:
         with self._reply_lock:
-            cap = self._raw_nn_capture
             self._raw_nn_capture = None
-            if cap is not None:
-                cap.done = True
 
     def _capture_raw_nn_line(self, line: str) -> bool:
         with self._reply_lock:
             cap = self._raw_nn_capture
             if cap is None or cap.done:
                 return False
-            if not cap.started:
+            if not cap.lines:
                 # Earlier commands may still have replies in stdout.
-                if line.lstrip().startswith(f"={cap.request_id} symmetry "):
-                    cap.started = True
+                tag, _, body = line.strip().partition(" ")
+                if tag == f"?{cap.request_id}":
+                    cap.error = body or "Engine rejected raw NN request"
+                    cap.done = True
+                elif tag == f"={cap.request_id}":
                     cap.lines.append(line)
-                return True
-            cap.lines.append(line)
-            if line.startswith("policyPass") or (not line.strip()):
-                cap.done = True
+            else:
+                cap.lines.append(line)
+                cap.done = line.startswith("policyPass") or not line.strip()
+            if cap.done:
+                self._raw_nn_ready.set()
             return True
 
-    def _send(self, s: str) -> None:
-        send_line(self.proc, s, self._log_out)
+    def _send(self, s: str) -> bool:
+        return not self._stdout_closed.is_set() and send_line(self.proc, s, self._log_out)
 
     @staticmethod
     def _truncate_io(msg: str, n: int = 20) -> str:

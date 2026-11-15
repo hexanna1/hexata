@@ -11,6 +11,9 @@ if TYPE_CHECKING:
     from gui.core import GuiCore
 
 
+EngineMove = Tuple[Side, Optional[int], Optional[int]]
+
+
 class EngineLifecycle:
     """Own engine effects; callers install logical state before reconciliation.
 
@@ -79,37 +82,49 @@ class EngineLifecycle:
 
     def clear_caches(self) -> None:
         core = self.core
-        core.engine.clear_analysis()
         core.engine.clear_cache()
         core.clear_all_cached_analysis()
         self.restart()
 
-    def poll_raw_nn(self, run: BatchRun) -> Tuple[bool, Optional[RawNNResult]]:
+    def start_raw_nn(self, run: BatchRun) -> None:
         if not run.raw_pending:
             run.raw_pending = self.core.engine.start_kata_raw_nn(0)
+
+    def poll_raw_nn(self, run: BatchRun) -> Tuple[bool, Optional[RawNNResult]]:
+        if not run.raw_pending:
+            self.start_raw_nn(run)
             return False, None
         done, raw = self.core.engine.poll_kata_raw_nn()
         if done:
             run.raw_pending = False
         return done, raw
 
-    def rebuild_position(self) -> None:
-        self.core.engine.clear_board()
-        for side, col, row in self.core._engine_position_moves():
+    def _play_moves(self, moves: Sequence[EngineMove]) -> None:
+        for side, col, row in moves:
             self.core.engine.play(side, col, row)
 
     def _sync_position(
-        self, old_moves: Sequence[Tuple[Side, Optional[int], Optional[int]]]
+        self, old_moves: Sequence[EngineMove], new_moves: Sequence[EngineMove]
     ) -> None:
         core = self.core
-        new_moves = core._engine_position_moves()
         common = 0
         while common < min(len(old_moves), len(new_moves)) and old_moves[common] == new_moves[common]:
             common += 1
-        for _ in old_moves[common:]:
+        rewind = len(old_moves) - common
+        idle_rewind = 0 < common == len(new_moves) and not core.session.analysis.enabled
+        # Each undo reapplies its retained history. Count those moves and the
+        # wire commands when comparing it with clearing and replaying the prefix.
+        undo_replay = rewind * (len(old_moves) + common - 1) // 2
+        if not new_moves or rewind + undo_replay > 1 + 2 * common + idle_rewind:
+            core.engine.clear_board()
+            self._play_moves(new_moves)
+            if idle_rewind:
+                # Replay can start pondering where undo would leave the engine idle.
+                core.engine.stop_analysis()
+            return
+        for _ in range(rewind):
             core.engine.undo()
-        for side, col, row in new_moves[common:]:
-            core.engine.play(side, col, row)
+        self._play_moves(new_moves[common:])
 
     @contextmanager
     def position_change(self, *, batch: bool = False) -> Iterator[None]:
@@ -118,53 +133,66 @@ class EngineLifecycle:
         state = core.session.analysis
         old_engine = core.engine
         old_size = core.board.n
-        old_path = tuple(core.current_path_moves())
+        old_rev = core.board.rev
         old_moves = core._engine_position_moves()
+        old_side = core.map_side_to_engine(core.current_side())
         old_candidates = frozenset(state.candidate_selection.candidates)
         old_mode = state.mode
-        was_running = state.enabled
         yield
 
         engine_changed = core.engine is not old_engine
-        reset = engine_changed or core.board.n != old_size
-        path_changed = tuple(core.current_path_moves()) != old_path
-        candidates_changed = state.candidate_selection.candidates != old_candidates
+        resized = core.board.n != old_size
+        position_changed = engine_changed or resized or core.board.rev != old_rev
+        new_moves = core._engine_position_moves() if position_changed else old_moves
         if not batch and isinstance(state.mode, BatchRun):
             state.mode = AnalysisModeTag.LIVE
-        mode_changed = state.mode is not old_mode
-        position_changed = reset or path_changed
-        analysis_changed = position_changed or candidates_changed
-        if was_running and analysis_changed:
-            self._pause(old_engine)
-        if reset:
-            if engine_changed:
-                old_engine.close()
-            else:
-                core.engine.set_board_size(core.board.n)
-                self.rebuild_position()
-                core.engine.clear_analysis()
-        elif path_changed:
-            self._sync_position(old_moves)
-            core.engine.clear_analysis()
         if position_changed:
             core.check_candidate_root()
         core._ensure_candidate_root()
 
         mode = state.mode
+        mode_changed = mode is not old_mode
         if isinstance(mode, BatchRun):
             mode.expected_rev = core.board.rev
-        if mode_changed and isinstance(old_mode, BatchRun) and not analysis_changed:
-            # An unchanged position needs only the new analyze command, which
-            # stops the previous search itself. Cancel a pending raw reply too.
+        moves_changed = new_moves != old_moves
+        engine_position_changed = engine_changed or resized or moves_changed
+        keep_live = (
+            position_changed
+            and not engine_position_changed
+            and mode is AnalysisModeTag.LIVE
+            and not mode_changed
+            and not (old_candidates or state.candidate_selection.candidates)
+            and core.map_side_to_engine(core.current_side()) == old_side
+        )
+        if engine_changed:
+            old_engine.close()
+        elif engine_position_changed:
+            # The next GTP command stops live analysis. Invalidate our reader
+            # before sending it, so late output cannot survive the change.
             core.engine.cancel_reply_capture()
-        # Raw batch steps request their next NN result on the following tick.
+            if resized:
+                core.engine.set_board_size(core.board.n)
+                if old_moves:
+                    # A request matching the NN canvas can leave the board intact.
+                    core.engine.clear_board()
+                self._play_moves(new_moves)
+            else:
+                core.engine.clear_analysis()
+                self._sync_position(old_moves, new_moves)
+        elif mode_changed and isinstance(old_mode, BatchRun):
+            core.engine.cancel_reply_capture()
+
         raw_step = (
             batch
             and mode is old_mode
             and isinstance(mode, BatchRun)
             and mode.kind == BatchKind.RAW_NN
         )
-        if not raw_step and (analysis_changed or mode_changed):
+        candidates_changed = state.candidate_selection.candidates != old_candidates
+        if raw_step and position_changed and not engine_position_changed:
+            # A logical Hex swap sends no position command to stop pondering.
+            core.engine.stop_analysis()
+        if not raw_step and (mode_changed or (position_changed and not keep_live) or candidates_changed):
             self.restart()
 
     def replace_engine(self, new_engine: KataHexEngine) -> bool:
@@ -174,18 +202,13 @@ class EngineLifecycle:
         if new_engine.game_type != core.board.game_type:
             new_engine.close()
             return False
-        was_running = core.session.analysis.enabled
         old_engine = core.engine
-        if was_running:
-            self._pause(old_engine)
         core.engine = new_engine
         try:
-            self.rebuild_position()
+            self._play_moves(core._engine_position_moves())
         except Exception:
             core.engine = old_engine
             new_engine.close()
-            if was_running:
-                self.restart()
             return False
         core.clear_all_cached_analysis()
         old_engine.close()
