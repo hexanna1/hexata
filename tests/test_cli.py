@@ -45,12 +45,19 @@ class CliTests(unittest.TestCase):
         recs = [
             AnalysisMove("b1", order=0, col=2, row=1, winrate=0.0, visits=100, prior=None, pv=None),
         ]
+        engine_a_cmd = ["a", "gtp", "-override-config", "ponderingEnabled=true"]
+        engine_b_cmd = ["b", "gtp", "--"]
 
-        with patch("cli.KataHexEngine", side_effect=[engine_a, engine_b]), patch(
+        with patch("cli.KataHexEngine", side_effect=[engine_a, engine_b]) as launch, patch(
             "cli._run_match_search_for_seconds", side_effect=[("completed", recs), ("completed", recs)]
         ) as run_search, patch("cli._emit") as emit:
-            ok, payload = cli._run_cli_match(args, engine_a_cmd=["a"], engine_b_cmd=["b"])
+            ok, payload = cli._run_cli_match(args, engine_a_cmd=engine_a_cmd, engine_b_cmd=engine_b_cmd)
 
+        no_ponder = ["-override-config", "ponderingEnabled=false"]
+        self.assertEqual(
+            [c.kwargs["cmd"] for c in launch.call_args_list],
+            [engine_a_cmd + no_ponder, engine_b_cmd[:-1] + no_ponder + ["--"]],
+        )
         self.assertTrue(ok)
         self.assertEqual(payload, {})
         self.assertEqual(run_search.call_count, 2)

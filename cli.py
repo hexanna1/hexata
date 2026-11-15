@@ -354,22 +354,15 @@ def _start_match_engines(
     engine_b_cmd: list[str],
     game_type: GameType,
 ) -> tuple[Optional[tuple[KataHexEngine, KataHexEngine]], Optional[str]]:
+    def start(cmd: list[str]) -> KataHexEngine:
+        end = next((i for i, arg in enumerate(cmd) if arg in {"--", "-ignore_rest"}), len(cmd))
+        match_cmd = [*cmd[:end], "-override-config", "ponderingEnabled=false", *cmd[end:]]
+        return KataHexEngine(board_size=board_n, cmd=match_cmd, game_type=game_type)
+
     engine_a: Optional[KataHexEngine] = None
     try:
-        engine_a = KataHexEngine(
-            board_size=board_n,
-            cmd=engine_a_cmd,
-            game_type=game_type,
-            engine_echo=False,
-            suppress_stderr=True,
-        )
-        engine_b = KataHexEngine(
-            board_size=board_n,
-            cmd=engine_b_cmd,
-            game_type=game_type,
-            engine_echo=False,
-            suppress_stderr=True,
-        )
+        engine_a = start(engine_a_cmd)
+        engine_b = start(engine_b_cmd)
     except OSError:
         if engine_a is not None:
             engine_a.close()
