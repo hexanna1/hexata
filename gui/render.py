@@ -1258,7 +1258,6 @@ class GuiRenderer:
             ("item", "p:prev   n:next   f:first   l:last   scroll:prev/next"),
             ("item", "ctrl+p:prev 10   ctrl+n:next 10   left/right:branch"),
             ("item", "shift+left/right:move branch"),
-            ("item", "click move list:go to move"),
             ("header", "Moves / edit"),
             ("item", ",:play best/PV   shift+p:pass   s:swap"),
             ("item", "left-drag:move stone   del:delete tail"),

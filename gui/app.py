@@ -28,6 +28,9 @@ from gui.render import GuiRenderer
 logger = logging.getLogger(__name__)
 GAME_TYPES = tuple(GameType)
 FRAME_RATE = 60
+KEY_REPEAT_DELAY = 0.2
+KEY_REPEAT_INTERVAL = 0.033
+COMMAND_MODIFIERS = pygame.KMOD_META | pygame.KMOD_GUI | pygame.KMOD_CTRL
 SPEED_HALF_LIFE_SECONDS = 1.0
 SPEED_DISPLAY_INTERVAL_SECONDS = 0.5
 
@@ -290,7 +293,7 @@ def run_gui(
 
     pygame.init()
     pygame.freetype.init()
-    pygame.key.set_repeat(400, 33)
+    pygame.key.set_repeat()
 
     flags = pygame.RESIZABLE
     renderer = GuiRenderer(
@@ -390,17 +393,20 @@ def run_gui(
             set_clipboard_text(text)
 
     running = True
+    held_key: Optional[pygame.event.Event] = None
+    repeat_at = 0.0
 
     def current_hover_cell() -> Optional[Tuple[int, int]]:
         mx, my = renderer.window_to_surface_pos(pygame.mouse.get_pos())
         return renderer.pixel_to_cell(mx, my)
 
-    def handle_keydown(ev: pygame.event.Event, ui: UiState) -> None:
+    def handle_keydown(ev: pygame.event.Event, ui: UiState) -> bool:
+        """Run the shortcut and return whether it repeats while held."""
         nonlocal running
         awrn_steps = [0.00, 0.01, 0.02, 0.04, 0.10, 0.20, 0.50, 1.00, 2.00]
         mods = ev.mod
         ch = ev.unicode
-        has_ctrl = bool(mods & (pygame.KMOD_META | pygame.KMOD_GUI | pygame.KMOD_CTRL))
+        has_ctrl = bool(mods & COMMAND_MODIFIERS)
         has_shift = bool(mods & pygame.KMOD_SHIFT)
         is_redo_shortcut = has_ctrl and (
             ev.key == pygame.K_y or ((mods & pygame.KMOD_SHIFT) and ev.key == pygame.K_z)
@@ -467,36 +473,35 @@ def run_gui(
             core.clear_analysis_caches()
         elif ev.key == pygame.K_p and (mods & pygame.KMOD_SHIFT) and not has_ctrl:
             core.try_pass_move()
+            return True
         elif ev.key == pygame.K_s and not has_ctrl:
             core.try_swap_move()
         elif is_redo_shortcut:
             core.redo_edit()
+            return True
         elif is_undo_shortcut:
             core.undo_edit()
-        elif has_ctrl and ev.key in (pygame.K_p, pygame.K_UP):
-            core.step_back_n(10)
-        elif has_ctrl and ev.key in (pygame.K_n, pygame.K_DOWN):
-            core.step_forward_n(10)
+            return True
         elif ev.key in (pygame.K_p, pygame.K_UP):
-            core.step_back()
+            core.step_back_n(10 if has_ctrl else 1)
+            return True
         elif ev.key in (pygame.K_n, pygame.K_DOWN):
-            core.step_forward()
-        elif ev.key == pygame.K_LEFT:
+            core.step_forward_n(10 if has_ctrl else 1)
+            return True
+        elif ev.key in (pygame.K_LEFT, pygame.K_RIGHT):
+            direction = -1 if ev.key == pygame.K_LEFT else 1
             if has_shift:
-                core.shift_branch(-1)
+                core.shift_branch(direction)
             else:
-                core.go_sibling(-1)
-        elif ev.key == pygame.K_RIGHT:
-            if has_shift:
-                core.shift_branch(1)
-            else:
-                core.go_sibling(1)
+                core.go_sibling(direction)
+            return True
         elif ev.key == pygame.K_f:
             core.go_first()
         elif ev.key == pygame.K_l:
             core.go_last()
         elif ev.key in (pygame.K_DELETE, pygame.K_BACKSPACE):
             core.delete_tail()
+            return True
         elif ev.key == pygame.K_x and (ev.mod & pygame.KMOD_SHIFT):
             core.clear_candidates()
         elif ch == ",":
@@ -509,17 +514,17 @@ def run_gui(
                 if top is not None:
                     col, row = top
                     core.try_play_move(col, row)
-        elif ch in ("+", "="):
-            core.adjust_pending_size(1)
-        elif ch in ("-", "_"):
-            core.adjust_pending_size(-1)
-        elif ch == "[":
-            step_awrn(-1)
-        elif ch == "]":
-            step_awrn(1)
+            return True
+        elif ch in ("+", "=", "-", "_"):
+            core.adjust_pending_size(1 if ch in ("+", "=") else -1)
+            return True
+        elif ch in ("[", "]"):
+            step_awrn(-1 if ch == "[" else 1)
+            return True
         elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
             if core.apply_pending_size():
                 renderer.apply_window_size(*pygame.display.get_window_size())
+        return False
 
     def handle_mouse_down(ev: pygame.event.Event, ui: UiState) -> None:
         if ev.button == 1:
@@ -611,7 +616,7 @@ def run_gui(
         return hover_cell
 
     def handle_events(ui: UiState) -> None:
-        nonlocal running
+        nonlocal running, held_key, repeat_at
         drag_cells: set[Tuple[int, int]] = set()
 
         def apply_drag() -> None:
@@ -620,7 +625,9 @@ def run_gui(
                 core.update_candidates(add=drag_cells - start, remove=drag_cells & start)
                 drag_cells.clear()
 
-        for ev in pygame.event.get():
+        events = pygame.event.get()
+        polled_at = time.monotonic()
+        for ev in events:
             if ev.type == pygame.MOUSEMOTION:
                 cell = candidate_drag_cell(ev, ui)
                 if cell is not None:
@@ -631,7 +638,13 @@ def run_gui(
             if ev.type == pygame.QUIT:
                 running = False
             elif ev.type == pygame.KEYDOWN:
-                handle_keydown(ev, ui)
+                held_key = ev if handle_keydown(ev, ui) else None
+                repeat_at = polled_at + KEY_REPEAT_DELAY
+            elif ev.type == pygame.KEYUP and held_key is not None:
+                if held_key.scancode == ev.scancode or held_key.mod != ev.mod:
+                    held_key = None
+            elif ev.type == pygame.WINDOWFOCUSLOST:
+                held_key = None
             elif ev.type == pygame.MOUSEBUTTONDOWN:
                 handle_mouse_down(ev, ui)
             elif ev.type == pygame.MOUSEBUTTONUP:
@@ -644,6 +657,11 @@ def run_gui(
             elif ev.type == pygame.VIDEORESIZE:
                 renderer.apply_window_size(ev.w, ev.h)
         apply_drag()
+        if running and held_key is not None and polled_at >= repeat_at:
+            repeat_at += KEY_REPEAT_INTERVAL
+            if repeat_at <= polled_at:
+                repeat_at = polled_at + KEY_REPEAT_INTERVAL
+            handle_keydown(held_key, ui)
 
     def update_frame_state(now: float, ui: UiState) -> Tuple[bool, bool, AnalysisSnapshot]:
         pressed = pygame.key.get_pressed()
