@@ -372,7 +372,7 @@ class KataHexEngine:
             cmd = [
                 *cmd,
                 "-override-config",
-                f"defaultBoardXSize={board_size},defaultBoardYSize={board_size}",
+                f"defaultBoardXSize={board_size},defaultBoardYSize={board_size},ponderingEnabled=false",
             ]
         self.proc = subprocess.Popen(
             cmd,

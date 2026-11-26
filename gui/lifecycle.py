@@ -100,8 +100,12 @@ class EngineLifecycle:
         return done, raw
 
     def _play_moves(self, moves: Sequence[EngineMove]) -> None:
+        core = self.core
         for side, col, row in moves:
-            self.core.engine.play(side, col, row)
+            core.engine.play(side, col, row)
+        if moves and not core.session.analysis.enabled:
+            # An engine started through a script may still have pondering enabled.
+            core.engine.stop_analysis()
 
     def _sync_position(
         self, old_moves: Sequence[EngineMove], new_moves: Sequence[EngineMove]
@@ -118,9 +122,6 @@ class EngineLifecycle:
         if not new_moves or rewind + undo_replay > 1 + 2 * common + idle_rewind:
             core.engine.clear_board()
             self._play_moves(new_moves)
-            if idle_rewind:
-                # Replay can start pondering where undo would leave the engine idle.
-                core.engine.stop_analysis()
             return
         for _ in range(rewind):
             core.engine.undo()
