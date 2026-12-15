@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from typing import Callable
 
-from board import Board, GameType, Move, MoveKind, Side
+from board import Board, GameType, Move, MoveKind
 from formats.hexworld import cell_to_col_row
 
 _MOVE_TOKEN_RE = re.compile(r"resign(?![0-9])|swap(?![0-9])|pass(?![0-9])|[a-z]+[0-9]+", re.IGNORECASE)
@@ -57,8 +57,8 @@ def parse_flexible_move_format(
 
     moves: list[Move] = []
     board = Board(board_size, game_type)
-    side = Side.RED
     for tok in tokens:
+        side = board.to_play
         if tok == "resign":
             continue
         if tok == "pass":
@@ -76,7 +76,6 @@ def parse_flexible_move_format(
         if not board.apply_move(mv):
             raise ValueError(f"Illegal move: {tok}")
         moves.append(mv)
-        side = Side.BLUE if side == Side.RED else Side.RED
     return moves
 
 

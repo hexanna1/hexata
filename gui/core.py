@@ -13,9 +13,8 @@ from board import (
     Move,
     MoveKind,
     Side,
-    coord_to_human,
 )
-from engine import KataHexEngine, map_coords_to_engine, map_side_to_engine
+from engine import KataHexEngine
 from formats import flexible_moves, hexata, hexworld
 from gui.analysis import GuiCoreAnalysisMixin
 from gui.lifecycle import EngineLifecycle
@@ -260,29 +259,6 @@ class GuiCore(GuiCoreAnalysisMixin):
                 return None
         return self._assert_never(mv.kind)
 
-    def _engine_move(
-        self, mv: Move, swap_transform: bool
-    ) -> Optional[Tuple[Side, Optional[int], Optional[int]]]:
-        match mv.kind:
-            case MoveKind.PLACE:
-                side = map_side_to_engine(mv.side, swap_transform)
-                col, row = map_coords_to_engine(mv.col, mv.row, swap_transform)
-                return side, col, row
-            case MoveKind.PASS:
-                return map_side_to_engine(mv.side, swap_transform), None, None
-            case MoveKind.SWAP:
-                # Swap is represented by the materialized opening, not a command.
-                return None
-        self._assert_never(mv.kind)
-
-    def _engine_position_moves(self) -> tuple[Tuple[Side, Optional[int], Optional[int]], ...]:
-        swap_transform = self.swap_transpose_active()
-        return tuple(
-            engine_move
-            for mv in self.applied_history()
-            if (engine_move := self._engine_move(mv, swap_transform)) is not None
-        )
-
     def replace_engine(self, new_engine: KataHexEngine) -> bool:
         return self.lifecycle.replace_engine(new_engine)
 
@@ -358,7 +334,7 @@ class GuiCore(GuiCoreAnalysisMixin):
         if illegal_index is not None:
             mv = all_moves[illegal_index]
             if mv.kind == MoveKind.PLACE:
-                return f"HexWorld illegal/duplicate move: {coord_to_human(mv.col, mv.row)}"
+                return f"HexWorld illegal/duplicate move: {mv.label}"
             if mv.kind == MoveKind.SWAP:
                 return "HexWorld illegal swap token placement"
             return "HexWorld illegal move"
@@ -367,16 +343,6 @@ class GuiCore(GuiCoreAnalysisMixin):
         tree.rebuild_from_line(past_moves, future_moves_parsed)
         self._install_imported_tree(size, tree)
         return None
-
-    def move_to_label(self, mv: Move) -> str:
-        match mv.kind:
-            case MoveKind.PLACE:
-                return coord_to_human(mv.col, mv.row)
-            case MoveKind.PASS:
-                return "pass"
-            case MoveKind.SWAP:
-                return "swap"
-        return self._assert_never(mv.kind)
 
     def is_swapped_stone_index(self, idx: int) -> bool:
         return idx == 0 and self.swap_active()
@@ -545,7 +511,7 @@ class GuiCore(GuiCoreAnalysisMixin):
         line = []
         for col, row in moves:
             line.append(Move.place(side, col, row))
-            side = self.flip_side(side)
+            side = side.other()
         return self._play_line(line)
 
     def try_play_move(self, col: int, row: int) -> bool:
@@ -706,7 +672,7 @@ class GuiCore(GuiCoreAnalysisMixin):
         stack = [(child, 0, offsets[child.id]) for child in reversed(tree.root.children)]
         while stack:
             node, row, lane = stack.pop()
-            label = self.move_to_label(node.move)
+            label = node.move.label
             cell = MovelistCell(node, lane, label, node.move.side)
             by_id[node.id] = cell
             if row == len(row_cells):

@@ -2,24 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from board import Board, GameType, Move, MoveKind, Side, coord_to_human
-from formats.hexworld import IGNORED_HEXWORLD_TOKENS, parse_hexworld_prefix
+from board import Board, GameType, Move, MoveKind, human_letters_to_col
+from formats.hexworld import IGNORED_HEXWORLD_TOKENS, move_to_token, parse_hexworld_prefix
 from history_tree import HistoryNode, MoveTree
-
-
-def _flip_side(side: Side) -> Side:
-    return Side.BLUE if side == Side.RED else Side.RED
-
-
-def _move_to_token(mv: Move) -> str:
-    match mv.kind:
-        case MoveKind.PLACE:
-            return coord_to_human(mv.col, mv.row)
-        case MoveKind.PASS:
-            return ":p"
-        case MoveKind.SWAP:
-            return ":s"
-    raise AssertionError(f"Unhandled move kind: {mv.kind}")
 
 
 def _mainline_tail_node(tree: MoveTree) -> HistoryNode:
@@ -29,49 +14,28 @@ def _mainline_tail_node(tree: MoveTree) -> HistoryNode:
     return node
 
 
-def _cursor_marker_node(tree: MoveTree) -> HistoryNode | None:
-    # Omitting the cursor marker is canonical shorthand for "end of mainline".
-    return None if tree.cursor is _mainline_tail_node(tree) else tree.cursor
-
-
-def _serialize_line(node: HistoryNode, *, include_peer_variations: bool, cursor_id: int | None) -> str:
-    parts: list[str] = []
-    stack: list[tuple[str, HistoryNode | None, bool]] = [("visit", node, include_peer_variations)]
-    while stack:
-        action, current, include_peers = stack.pop()
-        if action == "open":
-            parts.append("(")
-            continue
-        if action == "close":
-            parts.append(")")
-            continue
-        if current is None or current.move is None:
-            raise AssertionError("History tree node missing move")
-        parts.append(_move_to_token(current.move))
-        if current.id == cursor_id:
-            parts.append(",")
-        child = current.preferred_child
-        if child is not None:
-            stack.append(("visit", child, True))
-        if include_peers and current.parent is not None:
-            for peer in reversed(current.parent.children):
-                if peer is current:
-                    continue
-                stack.append(("close", None, False))
-                stack.append(("visit", peer, False))
-                stack.append(("open", None, False))
-    return "".join(parts)
-
-
 def build_hexata_format(size: int, tree: MoveTree) -> str:
-    first = tree.root.preferred_child
-    if first is None:
-        return f"{size},"
-    cursor = _cursor_marker_node(tree)
-    prefix = f"{size},"
-    if tree.cursor is tree.root:
-        prefix += ","
-    return f"{prefix}{_serialize_line(first, include_peer_variations=True, cursor_id=None if cursor is None else cursor.id)}"
+    parts = [f"{size},"]
+    cursor = None if tree.cursor is _mainline_tail_node(tree) else tree.cursor
+    if cursor is tree.root:
+        parts.append(",")
+    stack: list[HistoryNode | str] = []
+    if tree.root.preferred_child is not None:
+        stack.append(tree.root.preferred_child)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            parts.append(node)
+            continue
+        parts.append(move_to_token(node.move))
+        if node is cursor:
+            parts.append(",")
+        if node.preferred_child is not None:
+            stack.append(node.preferred_child)
+        if node is node.parent.preferred_child:
+            for peer in reversed(node.parent.variation_children()):
+                stack.extend((")", peer, "("))
+    return "".join(parts)
 
 
 @dataclass(slots=True)
@@ -95,15 +59,12 @@ class _Parser:
         if cols != rows:
             raise ValueError(f"Non-square boards are not supported: {cols}x{rows}")
         self.size = cols
-        self.pos = prefix_end
-        self._consume(",")
+        self.pos = prefix_end + 1
         self._consume_ignored_tokens()
-        if self._peek() == ",":
+        if self._take(","):
             self._mark_cursor(self.tree.root)
-            self._consume(",")
-            self._consume_ignored_tokens()
         if self.pos < len(self.text):
-            self._parse_line(self.tree.root, Board(self.size, self.game_type), Side.RED)
+            self._parse_moves()
         if self.pos != len(self.text):
             raise ValueError(f"Unexpected trailing text at position {self.pos + 1}")
         self.tree.cursor = self.cursor_node or _mainline_tail_node(self.tree)
@@ -114,10 +75,12 @@ class _Parser:
             return None
         return self.text[self.pos]
 
-    def _consume(self, token: str) -> None:
+    def _take(self, token: str) -> bool:
         if not self.text.startswith(token, self.pos):
-            raise ValueError(f"Expected '{token}' at position {self.pos + 1}")
+            return False
         self.pos += len(token)
+        self._consume_ignored_tokens()
+        return True
 
     def _mark_cursor(self, node: HistoryNode) -> None:
         if self.cursor_node is not None:
@@ -133,9 +96,8 @@ class _Parser:
             else:
                 return
 
-    def _parse_move_token(self, board: Board, side: Side) -> Move:
-        if self.pos >= len(self.text):
-            raise ValueError("Unexpected end of move text")
+    def _parse_move_token(self, board: Board) -> Move:
+        side = board.to_play
         if self.text.startswith(":p", self.pos):
             self.pos += 2
             return Move.pass_(side=side)
@@ -160,56 +122,46 @@ class _Parser:
         if self.pos == digits_start:
             raise ValueError(f"Expected row number at position {digits_start + 1}")
         row = int(self.text[digits_start:self.pos])
-        col = 0
-        for ch in letters:
-            col = (col * 26) + (ord(ch) - ord("a") + 1)
-        return Move.place(side=side, col=col, row=row)
+        return Move.place(side=side, col=human_letters_to_col(letters), row=row)
 
-    def _parse_line(self, parent: HistoryNode, board: Board, side: Side) -> None:
-        saw_move = False
-        current_parent = parent
-        current_board = board.copy()
-        current_side = side
-
+    def _parse_moves(self) -> None:
+        board = Board(self.size, self.game_type)
+        node = self.tree.root
+        suspended: list[HistoryNode] = []
         while True:
-            self._consume_ignored_tokens()
-            ch = self._peek()
-            if ch is None or ch == ")":
-                break
-            if ch == ",":
-                raise ValueError(f"Invalid cursor marker at position {self.pos + 1}")
-            before_move = current_board.copy()
-            mv = self._parse_move_token(before_move, current_side)
-            if self.tree.find_child(current_parent, mv) is not None:
-                raise ValueError(f"Duplicate sibling move in tree text: {_move_to_token(mv)}")
-            child = self.tree.append_child(current_parent, mv)
-            if not current_board.apply_move(mv):
-                raise ValueError(f"Illegal move in tree text: {_move_to_token(mv)}")
-            saw_move = True
-            self._consume_ignored_tokens()
+            if self._peek() in (None, ")"):
+                raise ValueError("Empty variation is not allowed")
             if self._peek() == ",":
-                self._mark_cursor(child)
-                self._consume(",")
+                raise ValueError(f"Invalid cursor marker at position {self.pos + 1}")
+            mv = self._parse_move_token(board)
+            if self.tree.find_child(node, mv) is not None:
+                raise ValueError(f"Duplicate sibling move in tree text: {move_to_token(mv)}")
+            if not board.apply_move(mv):
+                raise ValueError(f"Illegal move in tree text: {move_to_token(mv)}")
+            node = self.tree.append_child(node, mv)
+            self._consume_ignored_tokens()
+            if self._take(","):
+                self._mark_cursor(node)
 
-            while True:
-                self._consume_ignored_tokens()
-                if self._peek() != "(":
-                    break
-                self._consume("(")
-                self._parse_line(current_parent, before_move, current_side)
-                self._consume(")")
+            while suspended and self._take(")"):
+                resume = suspended.pop()
+                while node is not resume.parent:
+                    board.undo()
+                    node = node.parent
+                board.apply_move(resume.move)
+                node = resume
 
-            current_parent = child
-            current_side = _flip_side(current_side)
-
-        if not saw_move:
-            raise ValueError("Empty variation is not allowed")
+            if self._take("("):
+                suspended.append(node)
+                board.undo()
+                node = node.parent
+            elif self._peek() in (None, ")"):
+                if suspended:
+                    raise ValueError(f"Expected ')' at position {self.pos + 1}")
+                return
 
 
 def parse_hexata_format(
     text: str, *, game_type: GameType | str = GameType.HEX
 ) -> tuple[int, MoveTree]:
-    try:
-        return _Parser(text=text, game_type=GameType.parse(game_type)).parse()
-    except RecursionError as exc:
-        raise ValueError("Move text nesting too deep") from exc
+    return _Parser(text=text, game_type=GameType.parse(game_type)).parse()

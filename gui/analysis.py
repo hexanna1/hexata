@@ -9,7 +9,9 @@ from typing import Iterable, List, Optional, Sequence, Tuple
 
 from board import Move, MoveKind, Side, coord_to_human
 from engine import (
+    EMPTY_REPORT,
     AnalysisMove,
+    AnalysisReport,
     RawNNError,
     engine_swap_transform_active,
     map_coords_to_engine as map_engine_coords,
@@ -40,18 +42,13 @@ class GuiCoreAnalysisMixin:
         return isinstance(self.session.analysis.mode, BatchRun)
 
     def current_side(self) -> Side:
-        last = self.session.tree.cursor.move
-        return Side.RED if last is None else self.flip_side(last.side)
-
-    def flip_side(self, side: Side) -> Side:
-        return Side.BLUE if side == Side.RED else Side.RED
+        return self.board.to_play
 
     def swap_active(self) -> bool:
-        moves = self.applied_history()
-        return len(moves) >= 2 and moves[1].kind == MoveKind.SWAP
+        return self.board.swap_active
 
     def swap_transpose_active(self) -> bool:
-        return engine_swap_transform_active(self.board.game_type, self.applied_history())
+        return engine_swap_transform_active(self.board)
 
     def map_side_to_engine(self, side: Side) -> Side:
         return map_engine_side(side, self.swap_transpose_active())
@@ -59,36 +56,8 @@ class GuiCoreAnalysisMixin:
     def map_coords_to_engine(self, col: int, row: int) -> Tuple[int, int]:
         return map_engine_coords(col, row, self.swap_transpose_active())
 
-    def get_engine_analysis(self) -> List[AnalysisMove]:
-        recs = self.engine.get_analysis()
-        if not self.swap_transpose_active():
-            return recs
-
-        out: List[AnalysisMove] = []
-        for r in recs:
-            col, row = r.col, r.row
-            move = r.move
-            if col is not None and row is not None:
-                col, row = map_engine_coords(col, row, True)
-                move = coord_to_human(col, row)
-
-            pv = r.pv
-            if pv is not None:
-                pv = tuple(map_engine_coords(c, rr, True) for c, rr in pv)
-
-            out.append(
-                AnalysisMove(
-                    move=move,
-                    order=r.order,
-                    col=col,
-                    row=row,
-                    winrate=r.winrate,
-                    visits=r.visits,
-                    prior=r.prior,
-                    pv=pv,
-                )
-            )
-        return out
+    def _live_rows(self, report: AnalysisReport) -> tuple[AnalysisMove, ...]:
+        return report.transposed_rows if self.swap_transpose_active() else report.rows
 
     # -------------------- analysis cache --------------------
     @staticmethod
@@ -118,7 +87,7 @@ class GuiCoreAnalysisMixin:
         return struct.pack("<BBHH", *self._cache_move_token(mv))
 
     def cache_key_for_applied_moves(self, moves: Sequence[Move]) -> bytes:
-        side = Side.RED if not moves else self.flip_side(moves[-1].side)
+        side = Side.RED if not moves else moves[-1].side.other()
         h = self._cache_key_state(side)
         for mv in moves:
             h.update(self._cache_move_bytes(mv))
@@ -131,7 +100,7 @@ class GuiCoreAnalysisMixin:
         token = self._cache_move_bytes(mv)
         for state in states:
             state.update(token)
-        return states[int(self.flip_side(mv.side))].digest()
+        return states[int(mv.side.other())].digest()
 
     def cache_key(self) -> bytes:
         if self._key_rev != self.board.rev:
@@ -139,14 +108,11 @@ class GuiCoreAnalysisMixin:
             self._key_rev = self.board.rev
         return self._position_key
 
-    def cache_reset_sig(self) -> None:
-        self.session.analysis.last_cache_sig = None
-
     def clear_all_cached_analysis(self) -> None:
         self.session.analysis.cache.clear()
         self.session.analysis.root_eval_cache.clear()
         self.session.analysis.cache_clear_count += 1
-        self.cache_reset_sig()
+        self.session.analysis.last_cache_sig = None
 
     def clear_analysis_caches(self) -> None:
         self.lifecycle.clear_caches()
@@ -168,7 +134,7 @@ class GuiCoreAnalysisMixin:
         )
 
     def _merge_analysis_lists(
-        self, primary: List[AnalysisMove], secondary: List[AnalysisMove]
+        self, primary: Sequence[AnalysisMove], secondary: Sequence[AnalysisMove]
     ) -> List[AnalysisMove]:
         def row_key(r: AnalysisMove) -> tuple[str, int | str, int | None]:
             if r.col is not None and r.row is not None:
@@ -186,19 +152,7 @@ class GuiCoreAnalysisMixin:
         merged.extend(secondary_by_key.values())
         return merged
 
-    def _merge_live_into_cache(self, live: List[AnalysisMove]) -> None:
-        cache_key = self.cache_key()
-        existing = self.session.analysis.cache.get(cache_key)
-        if existing is None:
-            self.session.analysis.cache[cache_key] = list(live)
-            self.cache_reset_sig()
-            return
-
-        merged = self._merge_analysis_lists(live, existing)
-        self.session.analysis.cache[cache_key] = merged
-        self.cache_reset_sig()
-
-    def _candidate_cache_rows(self, live: List[AnalysisMove]) -> List[AnalysisMove]:
+    def _candidate_cache_rows(self, live: Sequence[AnalysisMove]) -> List[AnalysisMove]:
         selected = self.session.analysis.candidate_selection.candidates
         out: List[AnalysisMove] = []
         for r in live:
@@ -218,47 +172,60 @@ class GuiCoreAnalysisMixin:
             return
         self.session.analysis.root_eval_cache[cache_key] = synthetic_wr
 
-    def maybe_update_analysis_cache(self) -> None:
-        if not self.session.analysis.enabled:
-            return
-        live = self.get_engine_analysis()
-        if not live:
-            return
+    def _current_report(self) -> AnalysisReport:
+        state = self.session.analysis
+        if state.enabled or state.candidate_selection.candidates:
+            return self.engine.get_analysis()
+        return EMPTY_REPORT
+
+    def maybe_update_analysis_cache(self) -> AnalysisReport:
+        state = self.session.analysis
+        report = self._current_report()
+        if not state.enabled or not report.rows:
+            return report
 
         key = self.cache_key()
-        sig = (
-            key,
-            frozenset(self.session.analysis.candidate_selection.candidates),
-            tuple(
-                (r.move, r.order, r.col, r.row, r.visits, r.winrate, r.prior, r.pv)
-                for r in live
-            ),
-        )
-        if sig == self.session.analysis.last_cache_sig:
-            return
-
-        if self.session.analysis.candidate_selection.candidates:
-            candidate_rows = self._candidate_cache_rows(live)
-            if not candidate_rows:
-                return
-            existing = self.session.analysis.cache.get(key, [])
-            merged = self._merge_analysis_lists(existing, candidate_rows)
-            if merged != existing:
-                self.session.analysis.cache[key] = merged
-                self.cache_reset_sig()
-        else:
-            self._merge_live_into_cache(live)
-        self.session.analysis.last_cache_sig = sig
+        live = self._live_rows(report)
+        selected = state.candidate_selection.candidates
+        sig = (key, frozenset(selected), live)
+        if sig != state.last_cache_sig:
+            existing = state.cache.get(key, [])
+            if selected:
+                rows = self._candidate_cache_rows(live)
+                if rows:
+                    state.cache[key] = self._merge_analysis_lists(existing, rows)
+            else:
+                state.cache[key] = self._merge_analysis_lists(live, existing) if existing else list(live)
+            state.last_cache_sig = sig
+        return report
 
     # -------------------- analysis loop and controls --------------------
-    def tick(self, now: float) -> None:
-        if isinstance(self.session.analysis.mode, BatchRun):
-            self.step_batch_analysis(now)
-            self.maybe_update_analysis_cache()
-            return
-        if self.check_candidate_root():
+    def tick(self, now: float) -> AnalysisReport:
+        run = self.session.analysis.mode
+        if isinstance(run, BatchRun):
+            if self.board.rev != run.expected_rev:
+                self._rebuild_board_from_moves(self.current_path_moves())
+                self.cancel_batch_analysis()
+            elif self.session.analysis.candidate_selection.candidates:
+                self.cancel_batch_analysis()
+            elif run.kind == BatchKind.RAW_NN:
+                self._step_batch_raw_nn(run)
+                return EMPTY_REPORT
+        elif self.check_candidate_root():
             self.lifecycle.restart()
-        self.maybe_update_analysis_cache()
+
+        report = self.maybe_update_analysis_cache()
+        if report.failed:
+            self.set_analysis_enabled(False)
+            return EMPTY_REPORT
+        run = self.session.analysis.mode
+        if isinstance(run, BatchRun) and report.rows:
+            if run.first_update_at is None:
+                run.first_update_at = now
+            elif now - run.first_update_at >= SLOW_BATCH_SECONDS_PER_POS:
+                self._advance_batch_position(run)
+                return EMPTY_REPORT
+        return report
 
     def toggle_analysis(self) -> None:
         self.set_analysis_enabled(not self.session.analysis.enabled)
@@ -276,16 +243,16 @@ class GuiCoreAnalysisMixin:
             self.lifecycle.restart()
 
     # -------------------- analysis queries --------------------
-    def build_analysis_snapshot(self) -> AnalysisSnapshot:
+    def build_analysis_snapshot(self, report: Optional[AnalysisReport] = None) -> AnalysisSnapshot:
         candidate_mode = bool(self.session.analysis.candidate_selection.candidates)
-        live = self.get_engine_analysis() if self.session.analysis.enabled or candidate_mode else []
+        live = self._live_rows(self._current_report() if report is None else report)
         base = self.session.analysis.cache.get(self.cache_key(), [])
         candidates = self._candidate_analysis(live, base) if candidate_mode else []
         # Cached rows keep display order; candidates can upgrade their eval metadata.
         if candidate_mode:
             active = self._merge_analysis_lists(base, candidates) if base else candidates
         else:
-            active = base or (live if self.session.analysis.enabled else [])
+            active = base or list(live)
 
         best: Optional[AnalysisMove] = None
         for r in candidates if candidate_mode else active:
@@ -332,36 +299,17 @@ class GuiCoreAnalysisMixin:
             now = time.monotonic()
             if now >= deadline:
                 return
-            self.step_batch_analysis(now)
-
-    def step_batch_analysis(self, now: float) -> None:
-        run = self.session.analysis.mode
-        if not isinstance(run, BatchRun):
-            return
-        if self.board.rev != run.expected_rev:
-            self._rebuild_board_from_moves(self.current_path_moves())
-            self.cancel_batch_analysis()
-            return
-        if self._should_cancel_batch(run):
-            self.cancel_batch_analysis()
-            return
-        if run.kind == BatchKind.RAW_NN:
-            self._step_batch_raw_nn(run)
-            return
-        self._step_batch_timed(run, now)
-
-    def _should_cancel_batch(self, run: BatchRun) -> bool:
-        return (
-            (not self.session.analysis.enabled)
-            or self.session.analysis.candidate_selection.candidates
-        )
+            self.tick(now)
 
     def _step_batch_raw_nn(self, run: BatchRun) -> None:
         try:
             done, raw = self.lifecycle.poll_raw_nn(run)
             if not done:
                 return
-            if raw is None or raw.white_win is None:
+            if raw is None:
+                self.finish_batch_analysis()
+                return
+            if raw.white_win is None:
                 raise RawNNError("Missing win probability")
         except RawNNError as exc:
             logger.warning("Fast batch analysis failed: %s", exc)
@@ -374,18 +322,6 @@ class GuiCoreAnalysisMixin:
         self._cache_root_eval(blue_win)
         if self._advance_batch_position(run):
             self.lifecycle.start_raw_nn(run)
-
-    def _step_batch_timed(self, run: BatchRun, now: float) -> None:
-        live = self.get_engine_analysis()
-        if not live:
-            return
-        if run.first_update_at is None:
-            run.first_update_at = now
-            return
-        if now - run.first_update_at < SLOW_BATCH_SECONDS_PER_POS:
-            return
-        self.maybe_update_analysis_cache()
-        self._advance_batch_position(run)
 
     def _advance_batch_position(self, run: BatchRun) -> bool:
         next_ply = self.current_ply()
@@ -436,11 +372,8 @@ class GuiCoreAnalysisMixin:
         if had_candidates and self.session.analysis.enabled and not self.is_batch_analysis_active():
             self.lifecycle.candidates_changed()
 
-    def check_candidate_root(self) -> bool:
-        return self._invalidate_candidate_root()
-
     def _candidate_analysis(
-        self, live: List[AnalysisMove], cached: List[AnalysisMove]
+        self, live: Sequence[AnalysisMove], cached: List[AnalysisMove]
     ) -> List[AnalysisMove]:
         live_by_cell = {(r.col, r.row): r for r in live}
         cached_by_cell = {(r.col, r.row): r for r in cached}
@@ -449,7 +382,8 @@ class GuiCoreAnalysisMixin:
         for key in selection.candidates:
             source = live_by_cell.get(key)
             cached_row = cached_by_cell.get(key)
-            source = self._merge_analysis(source, cached_row) if source is not None else cached_row
+            if cached_row is not None:
+                source = self._merge_analysis(cached_row, source)
             if source is None:
                 col, row = key
                 source = AnalysisMove(
@@ -488,7 +422,7 @@ class GuiCoreAnalysisMixin:
         if selection.candidates and selection.root_key is None:
             selection.root_key = self.cache_key()
 
-    def _invalidate_candidate_root(self) -> bool:
+    def check_candidate_root(self) -> bool:
         selection = self.session.analysis.candidate_selection
         if (
             not selection.candidates

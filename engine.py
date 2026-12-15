@@ -8,11 +8,12 @@ import threading
 import subprocess
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import cached_property
 from itertools import count
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
-from board import GameType, Move, MoveKind, Side, coord_to_human, human_letters_to_col
+from board import Board, GameType, MoveKind, Side, coord_to_human, human_letters_to_col
 
 # -------------------- coords --------------------
 # Three coordinate systems:
@@ -31,7 +32,18 @@ def board_to_engine_xy(col: int, row: int) -> Tuple[int, int]:
     return (2 * col + row - 2, 2 * row - 1)
 
 
-def board_to_engine_vertex(col: int, row: int, game_type: GameType = GameType.HEX) -> str:
+def with_config_overrides(cmd: list[str], overrides: str) -> list[str]:
+    end = next((i for i, arg in enumerate(cmd) if arg in {"--", "-ignore_rest"}), len(cmd))
+    return [*cmd[:end], "-override-config", overrides, *cmd[end:]]
+
+
+def engine_side(side: Side) -> str:
+    return "B" if side == Side.RED else "W"
+
+
+def board_to_engine_vertex(col: Optional[int], row: Optional[int], game_type: GameType = GameType.HEX) -> str:
+    if col is None or row is None:
+        return "pass"
     match game_type:
         case GameType.HEX:
             x, y = board_to_engine_xy(col, row)
@@ -41,22 +53,34 @@ def board_to_engine_vertex(col: int, row: int, game_type: GameType = GameType.HE
     raise AssertionError(f"Unhandled game type: {game_type}")
 
 
-def engine_swap_transform_active(game_type: GameType, moves: Sequence[Move]) -> bool:
-    return (
-        game_type.swap_transposes
-        and len(moves) >= 2
-        and moves[1].kind == MoveKind.SWAP
-    )
+EngineMove = Tuple[Side, Optional[int], Optional[int]]
+
+
+def engine_swap_transform_active(board: Board) -> bool:
+    return board.game_type.swap_transposes and board.swap_active
 
 
 def map_side_to_engine(side: Side, swap_transform: bool) -> Side:
-    if not swap_transform:
-        return side
-    return Side.BLUE if side == Side.RED else Side.RED
+    return side.other() if swap_transform else side
 
 
 def map_coords_to_engine(col: int, row: int, swap_transform: bool) -> Tuple[int, int]:
     return (row, col) if swap_transform else (col, row)
+
+
+def engine_position_moves(board: Board) -> tuple[EngineMove, ...]:
+    swap = engine_swap_transform_active(board)
+    moves = []
+    for move in board.history:
+        if move.kind == MoveKind.SWAP:
+            continue
+        side = map_side_to_engine(move.side, swap)
+        if move.kind == MoveKind.PASS:
+            moves.append((side, None, None))
+        else:
+            col, row = map_coords_to_engine(move.col, move.row, swap)
+            moves.append((side, col, row))
+    return tuple(moves)
 
 
 # -------------------- analysis token -> board (col,row) --------------------
@@ -184,6 +208,31 @@ def analysis_total_visits(recs: Iterable[AnalysisMove]) -> int:
     return sum(r.visits or 0 for r in recs if r.is_symmetry_of is None)
 
 
+@dataclass(frozen=True)
+class AnalysisReport:
+    rows: tuple[AnalysisMove, ...] = ()
+    reported_at: Optional[float] = None
+    failed: bool = False
+
+    @cached_property
+    def visits(self) -> int:
+        return analysis_total_visits(self.rows)
+
+    @cached_property
+    def transposed_rows(self) -> tuple[AnalysisMove, ...]:
+        def transpose(r: AnalysisMove) -> AnalysisMove:
+            move = r.move
+            if r.col is not None and r.row is not None:
+                move = coord_to_human(r.row, r.col)
+            pv = tuple((y, x) for x, y in r.pv) if r.pv is not None else None
+            return replace(r, move=move, col=r.row, row=r.col, pv=pv)
+
+        return tuple(transpose(r) for r in self.rows)
+
+
+EMPTY_REPORT = AnalysisReport()
+
+
 @dataclass(frozen=True, slots=True)
 class RawNNResult:
     white_win: Optional[float]
@@ -250,7 +299,13 @@ def parse_kata_analyze_line(
             )
         )
 
-    out.sort(key=lambda r: r.order if r.order is not None else 10**9)
+    def sort_order(r: AnalysisMove) -> int:
+        return r.order if r.order is not None else 10**9
+
+    out.sort(key=sort_order)
+    by_move = {r.move: r for r in out}
+    if len(by_move) != len(out):
+        return sorted(by_move.values(), key=sort_order)
     return out
 
 
@@ -329,12 +384,11 @@ class KataHexEngine:
     ):
         self.board_n = board_size
         self.game_type = game_type
-        self._by_move: Dict[str, AnalysisMove] = {}
-        self._analysis_reported_at: Optional[float] = None
+        self._report = EMPTY_REPORT
         self._lock = threading.Lock()
-        self._analysis_mute_until_sync = False
-        self._analysis_active = False
-        self._analysis_id = 0
+        self._awaiting_ack = False
+        self._analysis_id: Optional[int] = None
+        self._size_rejected = False
         self._request_ids = count(1)
         self._param_cache: Dict[str, Union[str, float, int]] = {}
         self._io_lock = threading.Lock()
@@ -350,30 +404,31 @@ class KataHexEngine:
 
         def on_line(line: str):
             with self._lock:
-                if not self._analysis_active:
+                analysis_id = self._analysis_id
+                if analysis_id is None:
                     return
-                if self._analysis_mute_until_sync:
-                    if line.strip() == f"={self._analysis_id}":
-                        self._analysis_mute_until_sync = False
+                if self._awaiting_ack:
+                    tag = line.strip().partition(" ")[0]
+                    if tag == f"?{analysis_id}" or (tag == f"={analysis_id}" and self._size_rejected):
+                        self._fail_analysis()
+                    elif tag == f"={analysis_id}":
+                        self._awaiting_ack = False
                     return
-                recs = parse_kata_analyze_line(
-                    line, board_n=self.board_n, game_type=self.game_type
-                )
-                if recs:
-                    self._by_move = {r.move: r for r in recs}
-                    self._analysis_reported_at = time.monotonic()
+                board_n = self.board_n
+            recs = parse_kata_analyze_line(line, board_n=board_n, game_type=self.game_type)
+            if recs:
+                report = AnalysisReport(tuple(recs), time.monotonic())
+                with self._lock:
+                    if self._analysis_id == analysis_id:
+                        self._report = report
 
-        sized_at_launch = (
-            cmd[1:2] == ["gtp"]
-            and {"-config", "-model"}.issubset(cmd)
-            and {"--", "-ignore_rest"}.isdisjoint(cmd)
-        )
-        if sized_at_launch:
-            cmd = [
-                *cmd,
-                "-override-config",
-                f"defaultBoardXSize={board_size},defaultBoardYSize={board_size},ponderingEnabled=false",
-            ]
+        sized_at_launch = False
+        if cmd[1:2] == ["gtp"]:
+            overrides = "reportAnalysisWinratesAs=SIDETOMOVE"
+            if {"-config", "-model"}.issubset(cmd) and {"--", "-ignore_rest"}.isdisjoint(cmd):
+                sized_at_launch = True
+                overrides += f",defaultBoardXSize={board_size},defaultBoardYSize={board_size},ponderingEnabled=false"
+            cmd = with_config_overrides(cmd, overrides)
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -386,6 +441,10 @@ class KataHexEngine:
         def on_stdout_line(line: str) -> None:
             self._echo_debug(line)
             self._log_io("in", line)
+            # ID 0 is reserved for boardsize. A rejection leaves the engine on its old board.
+            if line.startswith(("=0", "?0")):
+                self._size_rejected = line.startswith("?")
+                return
             if self._capture_raw_nn_line(line):
                 return
             on_line(line)
@@ -394,7 +453,10 @@ class KataHexEngine:
             try:
                 _pump(self.proc.stdout, on_stdout_line)
             finally:
-                self._stdout_closed.set()
+                with self._lock:
+                    self._stdout_closed.set()
+                    if self._analysis_id is not None:
+                        self._fail_analysis()
                 self._raw_nn_ready.set()
 
         threading.Thread(target=pump_stdout, daemon=True).start()
@@ -408,9 +470,9 @@ class KataHexEngine:
         self._check_startup_health()
 
     def set_board_size(self, n: int) -> None:
-        self.board_n = n
         self.clear_analysis()
-        self._send(f"boardsize {n}")
+        self.board_n = n
+        self._send(f"0 boardsize {n}")
 
     def clear_board(self) -> None:
         self.clear_analysis()
@@ -418,29 +480,21 @@ class KataHexEngine:
 
     def clear_analysis(self) -> None:
         with self._lock:
-            self._analysis_mute_until_sync = False
-            self._analysis_active = False
-            self._by_move.clear()
-            self._analysis_reported_at = None
+            self._analysis_id = None
+            self._report = EMPTY_REPORT
 
     def clear_cache(self) -> None:
         self.clear_analysis()
         self._send("clear_cache")
 
     def stop_analysis(self) -> None:
-        # Mark analysis inactive first so late lines get ignored.
         with self._lock:
-            self._analysis_active = False
+            self._analysis_id = None
         self.cancel_reply_capture()
         self._send("stop")
 
     def play(self, side: Side, col: Optional[int], row: Optional[int]) -> None:
-        # Engine expects "B"/"W"
-        eng = "B" if side == Side.RED else "W"
-        if col is None or row is None:
-            self._send(f"play {eng} pass")
-            return
-        self._send(f"play {eng} {board_to_engine_vertex(col, row, self.game_type)}")
+        self._send(f"play {engine_side(side)} {board_to_engine_vertex(col, row, self.game_type)}")
 
     def undo(self) -> None:
         self._send("undo")
@@ -452,17 +506,13 @@ class KataHexEngine:
         self._param_cache[name] = value
         self._send(f"kata-set-param {name} {value}")
 
-    @staticmethod
-    def _engine_side(side: Side) -> str:
-        return "B" if side == Side.RED else "W"
-
     def start_analysis(
         self,
         side_to_analyze: Side,
         interval_cs: int,
         allow_filters: Sequence[Tuple[Side, Sequence[Tuple[int, int]]]] = (),
     ) -> None:
-        parts = ["kata-analyze", self._engine_side(side_to_analyze), str(interval_cs)]
+        parts = ["kata-analyze", engine_side(side_to_analyze), str(interval_cs)]
         for side, moves in allow_filters:
             tokens: List[str] = []
             for col, row in moves:
@@ -471,24 +521,24 @@ class KataHexEngine:
                     raise ValueError(f"Invalid analysis move: {(col, row)!r}")
                 tokens.append(tok)
             if tokens:
-                parts.extend(["allow", self._engine_side(side), ",".join(tokens), "1"])
+                parts.extend(["allow", engine_side(side), ",".join(tokens), "1"])
         # Arm the reader before sending: the engine may acknowledge immediately.
         with self._lock:
             self._analysis_id = analysis_id = next(self._request_ids)
-            self._analysis_active = True
-            self._analysis_mute_until_sync = True
-        self._send(f"{analysis_id} " + " ".join(parts))
+            self._awaiting_ack = True
+            self._report = EMPTY_REPORT
+        if not self._send(f"{analysis_id} " + " ".join(parts)):
+            with self._lock:
+                if self._analysis_id == analysis_id:
+                    self._fail_analysis()
 
-    def get_analysis(self) -> List[AnalysisMove]:
-        with self._lock:
-            items = list(self._by_move.values())
-        items.sort(key=lambda r: r.order if r.order is not None else 10**9)
-        return items
+    def _fail_analysis(self) -> None:
+        self._analysis_id = None
+        self._report = AnalysisReport(failed=True)
 
-    def get_analysis_progress(self) -> Tuple[int, Optional[float]]:
+    def get_analysis(self) -> AnalysisReport:
         with self._lock:
-            visits = analysis_total_visits(self._by_move.values())
-            return visits, self._analysis_reported_at
+            return self._report
 
     def start_kata_raw_nn(self, symmetry: int = 0) -> bool:
         # KataHex implicitly stops live analysis when running kata-raw-nn, so callers
@@ -524,7 +574,12 @@ class KataHexEngine:
             raise RawNNError(cap.error)
         if not cap.done:
             raise RawNNError("Engine output closed during raw NN request")
-        return (True, parse_kata_raw_nn_block("".join(cap.lines)))
+        if not cap.lines:
+            return (True, None)
+        try:
+            return (True, parse_kata_raw_nn_block("".join(cap.lines)))
+        except (ValueError, IndexError):
+            return (True, None)
 
     def cancel_reply_capture(self) -> None:
         with self._reply_lock:
@@ -542,7 +597,10 @@ class KataHexEngine:
                     cap.error = body or "Engine rejected raw NN request"
                     cap.done = True
                 elif tag == f"={cap.request_id}":
-                    cap.lines.append(line)
+                    if self._size_rejected:
+                        cap.done = True
+                    else:
+                        cap.lines.append(line)
             else:
                 cap.lines.append(line)
                 cap.done = line.startswith("policyPass") or not line.strip()

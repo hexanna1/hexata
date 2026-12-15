@@ -3,7 +3,7 @@ import sys
 from unittest import mock
 
 from board import Board, GameType, Move, MoveKind, Side
-from engine import AnalysisMove
+from engine import AnalysisMove, AnalysisReport, engine_position_moves
 from gui.core import GuiCore
 from gui.state import AnalysisModeTag
 from formats import hexata
@@ -62,7 +62,7 @@ class FakeEngine:
         self.calls.append(("set_board_size", n))
 
     def get_analysis(self):
-        return list(self.analysis)
+        return AnalysisReport(tuple(self.analysis))
 
 
 class RawCaptureBlockingEngine(FakeEngine):
@@ -187,7 +187,7 @@ class GuiCoreTests(unittest.TestCase):
             self.assertTrue(probe.apply_move(mv))
         self.assertEqual(probe.history, list(core.applied_history()))
         self.assertEqual(probe.occ, core.board.occ)
-        self.assertEqual(tuple(core.engine.played), core._engine_position_moves())
+        self.assertEqual(tuple(core.engine.played), engine_position_moves(core.board))
         selection = core.session.analysis.candidate_selection
         self.assertEqual(bool(selection.candidates), selection.root_key is not None)
         if selection.candidates:
@@ -744,7 +744,7 @@ class GuiCoreTests(unittest.TestCase):
         self._seed_swap_line(core, tail=[(5, 4)])
 
         moves = core.visible_line_moves()
-        labels = [core.move_to_label(moves[i]) for i in range(len(moves))]
+        labels = [move.label for move in moves]
         self.assertEqual(labels, ["c2", "swap", "e4"])
 
     def test_try_swap_move_prefers_redo_swap_over_new_swap(self):
@@ -806,7 +806,7 @@ class GuiCoreTests(unittest.TestCase):
         swap_mv = core.mainline_tail_moves()[0]
         self.assertEqual((swap_mv.col, swap_mv.row), (4, 2))
         seq = core.visible_line_moves()
-        self.assertEqual([core.move_to_label(seq[i]) for i in range(len(seq))], ["d2", "swap"])
+        self.assertEqual([move.label for move in seq], ["d2", "swap"])
 
     def test_drag_first_move_prunes_only_illegal_swap_descendant(self):
         core, _engine = self._mk_core()
@@ -938,7 +938,7 @@ class GuiCoreTests(unittest.TestCase):
         self.assertEqual(self._history_coords(core), [(4, 2)])
         self.assertEqual([mv.kind for mv in core.mainline_tail_moves()], [MoveKind.SWAP, MoveKind.PLACE])
         seq = core.visible_line_moves()
-        self.assertEqual([core.move_to_label(seq[i]) for i in range(len(seq))], ["d2", "swap", "d2"])
+        self.assertEqual([move.label for move in seq], ["d2", "swap", "d2"])
 
         core.step_forward_n(2)
         self.assertEqual(self._history_coords(core), [(2, 4), None, (4, 2)])
@@ -1015,10 +1015,10 @@ class GuiCoreTests(unittest.TestCase):
                 self.assertEqual(core.board.history, before_history)
                 self.assertEqual(engine.calls, before_calls)
 
-    def test_parse_hexata_format_maps_recursion_error_to_value_error(self):
-        with mock.patch("formats.hexata._Parser.parse", side_effect=RecursionError("boom")):
-            with self.assertRaises(ValueError):
-                hexata.parse_hexata_format("5,a1")
+    def test_deep_variations_round_trip(self):
+        text = "5," + "a1(:p" * 1200 + "," + ")" * 1200
+        size, tree = hexata.parse_hexata_format(text)
+        self.assertEqual(hexata.build_hexata_format(size, tree), text)
 
     def test_load_hexata_format_out_of_range_rejected_before_full_parse(self):
         core, _engine = self._mk_core()

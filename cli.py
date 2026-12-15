@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 import time
-from typing import Iterator, Optional
+from typing import Iterable, Iterator, Optional, Sequence
 
 from board import (
     MAX_BOARD_SIZE,
@@ -26,10 +26,13 @@ from engine import (
     KataHexEngine,
     analysis_total_visits,
     board_to_engine_vertex,
+    engine_position_moves,
+    engine_side,
     engine_swap_transform_active,
     map_coords_to_engine,
     map_side_to_engine,
     parse_analysis_move_token,
+    with_config_overrides,
 )
 from formats import hexworld
 from formats.hexworld import cell_to_col_row
@@ -38,7 +41,8 @@ STARTUP_TIMEOUT_SECONDS = 30.0
 POLL_SECONDS = 0.02
 _FILTER_MOVE_RE = re.compile(r"[a-z]+[0-9]+")
 _ANALYSIS_CONCURRENCY = 64
-_AnalysisJob = tuple[dict, dict, Board, bool, Optional[int]]
+_AnalysisTurn = tuple[int, dict, Board]
+_AnalysisJob = tuple[dict, Iterable[_AnalysisTurn], bool]
 
 
 def _emit(payload: dict) -> None:
@@ -84,13 +88,6 @@ def _parse_filter_move_stream(raw: str) -> tuple[tuple[int, int], ...]:
     return tuple(out)
 
 
-def _parse_analyze_position_spec(raw: str) -> tuple[str, tuple[tuple[int, int], ...]]:
-    if "::" not in raw:
-        return raw, ()
-    position, moves = raw.rsplit("::", 1)
-    return position, _parse_filter_move_stream(moves)
-
-
 def _to_output_row(r: AnalysisMove, *, side_to_play: Side) -> dict:
     move = r.move.lower()
     if r.col is not None and r.row is not None:
@@ -102,14 +99,6 @@ def _to_output_row(r: AnalysisMove, *, side_to_play: Side) -> dict:
         "visits": r.visits,
         "prior": _round6(r.prior),
     }
-
-
-def _move_to_text(mv) -> str:
-    if mv.kind == MoveKind.PASS:
-        return "pass"
-    if mv.kind == MoveKind.SWAP:
-        return "swap"
-    return coord_to_human(mv.col, mv.row)
 
 
 def _opening_line_to_text(line: tuple[tuple[int, int], ...]) -> str:
@@ -132,7 +121,7 @@ def _search_failure_error(status: str) -> str:
 
 
 def _search_payload_from_moves(
-    recs: list[AnalysisMove],
+    recs: Sequence[AnalysisMove],
     *,
     side_to_play: Side,
     top_n: Optional[int],
@@ -204,7 +193,7 @@ def _sample_weighted_match_move(
 
 def _sample_match_search_move(
     board: Board,
-    recs: list[AnalysisMove],
+    recs: Sequence[AnalysisMove],
     *,
     temp: float,
     rng: random.Random,
@@ -231,21 +220,24 @@ def _run_match_search_for_seconds(
     seconds: float,
     *,
     interval_cs: int = 15,
-) -> tuple[str, Optional[list[AnalysisMove]]]:
+) -> tuple[str, Optional[Sequence[AnalysisMove]]]:
     engine.clear_analysis()
     engine.start_analysis(side, interval_cs)
     first_update_at: Optional[float] = None
     wait_started_at = time.monotonic()
     try:
         while True:
-            recs = engine.get_analysis()
-            if first_update_at is None and recs:
-                first_update_at = time.monotonic()
-            if first_update_at is not None and time.monotonic() - first_update_at >= seconds:
-                return "completed", recs
+            report = engine.get_analysis()
             if engine.proc.poll() is not None:
                 return "engine_exited", None
-            if first_update_at is None and time.monotonic() - wait_started_at >= STARTUP_TIMEOUT_SECONDS:
+            if report.failed:
+                return "analysis_failed", None
+            now = time.monotonic()
+            if first_update_at is None and report.rows:
+                first_update_at = now
+            if first_update_at is not None and now - first_update_at >= seconds:
+                return "completed", report.rows
+            if first_update_at is None and now - wait_started_at >= STARTUP_TIMEOUT_SECONDS:
                 return "startup_timeout", None
             time.sleep(POLL_SECONDS)
     finally:
@@ -260,11 +252,9 @@ def _match_visits_temp(
     opening_len: int,
     played_len: int,
 ) -> float:
-    if base_visits_temp == 0.0:
-        return 0.0
     moves_after_opening = max(0, played_len - opening_len)
     pair_index = 1 + (moves_after_opening // 2)
-    return base_visits_temp / (pair_index**visits_temp_decay)
+    return base_visits_temp * pair_index ** -visits_temp_decay
 
 
 def _match_payload(
@@ -340,11 +330,9 @@ def _validate_match_args(
 
     for line in openings:
         probe = Board(args.size, game_type)
-        side = Side.RED
         for col, row in line:
-            if not probe.place(side, col, row):
+            if not probe.place(probe.to_play, col, row):
                 return None, f"Illegal opening line: {_opening_line_to_text(line)}"
-            side = Side.BLUE if side == Side.RED else Side.RED
     return openings, None
 
 
@@ -355,8 +343,7 @@ def _start_match_engines(
     game_type: GameType,
 ) -> tuple[Optional[tuple[KataHexEngine, KataHexEngine]], Optional[str]]:
     def start(cmd: list[str]) -> KataHexEngine:
-        end = next((i for i, arg in enumerate(cmd) if arg in {"--", "-ignore_rest"}), len(cmd))
-        match_cmd = [*cmd[:end], "-override-config", "ponderingEnabled=false", *cmd[end:]]
+        match_cmd = with_config_overrides(cmd, "ponderingEnabled=false")
         return KataHexEngine(board_size=board_n, cmd=match_cmd, game_type=game_type)
 
     engine_a: Optional[KataHexEngine] = None
@@ -399,11 +386,10 @@ def _run_match_game(
     red_name, blue_name = (
         (args.engine_a, args.engine_b) if engine_a_is_red else (args.engine_b, args.engine_a)
     )
-    side = Side.RED
     game_plies: list[dict] = []
 
     def finish(
-        recs: list[AnalysisMove],
+        recs: Sequence[AnalysisMove],
         *,
         winner: Optional[str] = None,
         result: Optional[str] = None,
@@ -451,6 +437,7 @@ def _run_match_game(
         return error
 
     for col, row in opening:
+        side = board.to_play
         if not board.place(side, col, row):
             return fail(f"Failed to apply opening move: {coord_to_human(col, row)}")
         game_plies.append(
@@ -462,9 +449,9 @@ def _run_match_game(
         )
         engine_a.play(side, col, row)
         engine_b.play(side, col, row)
-        side = Side.BLUE if side == Side.RED else Side.RED
 
     while True:
+        side = board.to_play
         actor_engine = red_engine if side == Side.RED else blue_engine
         actor_name = red_name if side == Side.RED else blue_name
         visits_temp = _match_visits_temp(
@@ -518,7 +505,6 @@ def _run_match_game(
         )
         engine_a.play(side, col, row)
         engine_b.play(side, col, row)
-        side = Side.BLUE if side == Side.RED else Side.RED
 
 
 def _run_cli_match(
@@ -580,38 +566,23 @@ def _iter_cli_positions(positions: list[str]) -> Iterator[str]:
 def _analysis_engine_command(engine_cmd: list[str], *, raw_nn: bool) -> list[str]:
     if len(engine_cmd) < 2 or engine_cmd[1] != "gtp":
         raise ValueError("Engine command must use the KataGo gtp subcommand")
-    cmd = list(engine_cmd)
-    cmd[1] = "analysis"
-    overrides = {
-        "nnMaxBatchSize": str(_ANALYSIS_CONCURRENCY),
-        "numAnalysisThreads": str(_ANALYSIS_CONCURRENCY),
-        "numSearchThreads": "1",
-        "reportAnalysisWinratesAs": "BLACK",
-    }
-    if raw_nn:
-        overrides.update(
-            nnForcedSymmetry="0",
-            nnPolicyTemperature="1.0",
-            wideRootNoise="0",
-        )
-    try:
-        override_idx = cmd.index("-override-config")
-    except ValueError:
-        cmd.extend(["-override-config", ""])
-        override_idx = len(cmd) - 2
-    existing = [part for part in cmd[override_idx + 1].split(",") if part]
-    existing = [part for part in existing if part.split("=", 1)[0].strip() not in overrides]
-    cmd[override_idx + 1] = ",".join(
-        [*existing, *(f"{key}={value}" for key, value in overrides.items())]
+    cmd = [engine_cmd[0], "analysis", *engine_cmd[2:]]
+    # Bot 0 settings take precedence over global defaults. Empty overrides unset them.
+    overrides = (
+        f"nnMaxBatchSize={_ANALYSIS_CONCURRENCY},numAnalysisThreads={_ANALYSIS_CONCURRENCY},"
+        "numSearchThreadsPerAnalysisThread=,numSearchThreads0=,numSearchThreads=1,reportAnalysisWinratesAs=BLACK"
     )
-    return cmd
+    if raw_nn:
+        overrides += ",nnForcedSymmetry=0,nnPolicyTemperature0=,nnPolicyTemperature=1.0,wideRootNoise0=,wideRootNoise=0"
+    return with_config_overrides(cmd, overrides)
 
 
 def _parse_analysis_position(
     position: str,
     *,
     game_type: GameType,
-) -> tuple[Board, list[Move], list[Move], str]:
+    batch: bool,
+) -> tuple[Board, list[Move], str]:
     url_game_type = hexworld.url_game_type(position)
     if url_game_type is not None and url_game_type != game_type:
         raise ValueError(
@@ -626,13 +597,14 @@ def _parse_analysis_position(
     board = Board(size, game_type)
     for move in past_moves:
         if not board.apply_move(move):
-            raise ValueError(f"Illegal move: {_move_to_text(move)}")
-    probe = board.copy()
+            raise ValueError(f"Illegal move: {move.label}")
+    probe = board.copy() if future_moves and not batch else board
     for move in future_moves:
         if not probe.apply_move(move):
-            raise ValueError(f"Illegal move: {_move_to_text(move)}")
+            raise ValueError(f"Illegal move: {move.label}")
     canonical_url = hexworld.build_position_url(game_type, size, past_moves, future_moves)
-    return board, past_moves, future_moves, canonical_url
+    moves = past_moves + future_moves if batch else past_moves
+    return board, moves, canonical_url
 
 
 def _analysis_request(
@@ -643,19 +615,11 @@ def _analysis_request(
     filter_moves: tuple[tuple[int, int], ...] = (),
     analysis_wide_root_noise: Optional[float] = None,
 ) -> tuple[dict, bool]:
-    swap_transform = engine_swap_transform_active(board.game_type, board.history)
-
-    engine_moves: list[list[str]] = []
-    for move in board.history:
-        if move.kind == MoveKind.SWAP:
-            continue
-        side = map_side_to_engine(move.side, swap_transform)
-        if move.kind == MoveKind.PASS:
-            vertex = "pass"
-        else:
-            col, row = map_coords_to_engine(int(move.col), int(move.row), swap_transform)
-            vertex = board_to_engine_vertex(col, row, board.game_type)
-        engine_moves.append(["B" if side == Side.RED else "W", vertex])
+    swap_transform = engine_swap_transform_active(board)
+    engine_moves = [
+        [engine_side(side), board_to_engine_vertex(col, row, board.game_type)]
+        for side, col, row in engine_position_moves(board)
+    ]
 
     request = {
         "id": request_id,
@@ -669,11 +633,11 @@ def _analysis_request(
     }
     if visits is not None:
         settings: dict[str, int | float] = {
-            "maxPlayouts": 1 << 50,
-            "maxTime": 1.0e20,
+            "maxPlayouts0": 1 << 50,
+            "maxTime0": 1.0e20,
         }
         if analysis_wide_root_noise is not None:
-            settings["wideRootNoise"] = analysis_wide_root_noise
+            settings["wideRootNoise0"] = analysis_wide_root_noise
         request["overrideSettings"] = settings
 
     if filter_moves:
@@ -688,11 +652,10 @@ def _analysis_request(
                 raise ValueError(f"Filtered move not empty: {move}")
             engine_col, engine_row = map_coords_to_engine(col, row, swap_transform)
             vertices.append(board_to_engine_vertex(engine_col, engine_row, board.game_type))
-        side = Side.RED if len(board.history) % 2 == 0 else Side.BLUE
-        side = map_side_to_engine(side, swap_transform)
+        side = map_side_to_engine(board.to_play, swap_transform)
         request["allowMoves"] = [
             {
-                "player": "B" if side == Side.RED else "W",
+                "player": engine_side(side),
                 "moves": vertices,
                 "untilDepth": 1,
             }
@@ -755,7 +718,7 @@ def _search_payload_from_response(
     if not isinstance(root_info, dict) or not isinstance(root_info.get("visits"), int):
         raise ValueError("Analysis response missing root visits")
 
-    side_to_play = Side.RED if len(board.history) % 2 == 0 else Side.BLUE
+    side_to_play = board.to_play
     recs: list[AnalysisMove] = []
     for fallback_order, info in enumerate(move_infos):
         if not isinstance(info, dict) or not isinstance(info.get("move"), str):
@@ -766,9 +729,7 @@ def _search_payload_from_response(
             coords = parse_analysis_move_token(token, board.n, board.game_type)
             if coords is None:
                 raise ValueError(f"Analysis response contains an invalid move: {token}")
-            col, row = coords
-            if swap_transform:
-                col, row = row, col
+            col, row = map_coords_to_engine(*coords, swap_transform)
         black_winrate = info.get("winrate")
         if not isinstance(black_winrate, (int, float)):
             raise ValueError("Analysis response move missing winrate")
@@ -856,33 +817,35 @@ def _analysis_payload_from_response(
 
 def _resolve_analysis_jobs(
     requests: list[dict],
-    jobs: dict[tuple[str, int], _AnalysisJob],
+    jobs: dict[str, _AnalysisJob],
     *,
     engine_cmd: list[str],
     visits: Optional[int],
+    top_n: Optional[int],
 ) -> tuple[int, bool]:
     responses, elapsed_ms, had_error = _run_analysis_subcommand(
         requests,
         engine_cmd=engine_cmd,
         raw_nn=visits is None,
     )
-    for (request_id, turn), (record, target, board, swap_transform, top_n) in jobs.items():
-        response = responses.get((request_id, turn), responses.get((request_id, None)))
-        try:
-            if response is None:
-                raise ValueError("Engine exited before analysis completed")
-            if response.get("error"):
-                raise ValueError(str(response["error"]))
-            target["analyze"] = _analysis_payload_from_response(
-                response,
-                board=board,
-                swap_transform=swap_transform,
-                visits=visits,
-                top_n=top_n,
-            )
-        except (AttributeError, TypeError, ValueError) as exc:
-            record["error"] = str(exc)
-            had_error = True
+    for request_id, (record, turns, swap_transform) in jobs.items():
+        for turn, target, board in turns:
+            response = responses.pop((request_id, turn), responses.get((request_id, None)))
+            try:
+                if response is None:
+                    raise ValueError("Engine exited before analysis completed")
+                if response.get("error"):
+                    raise ValueError(str(response["error"]))
+                target["analyze"] = _analysis_payload_from_response(
+                    response,
+                    board=board,
+                    swap_transform=swap_transform,
+                    visits=visits,
+                    top_n=top_n,
+                )
+            except (AttributeError, TypeError, ValueError) as exc:
+                record["error"] = str(exc)
+                had_error = True
     return elapsed_ms, had_error
 
 
@@ -895,130 +858,83 @@ def _emit_analysis_records(records: list[dict], elapsed_ms: int, had_error: bool
     return 1 if had_error else 0
 
 
-def _run_analyze_positions(
+def _batch_turns(
+    size: int, game_type: GameType, moves: list[Move], batch: dict
+) -> Iterator[_AnalysisTurn]:
+    board = Board(size, game_type)
+    engine_turn = 0
+    for ply, move in enumerate(moves, start=1):
+        row = {"ply": ply, "side": _side_to_text(move.side), "played": move.label}
+        batch["plies"].append(row)
+        # Skip the pre-swap position so all analyzed turns use the same projection.
+        if move.kind != MoveKind.SWAP:
+            if ply != 1:
+                yield engine_turn, row, board
+            engine_turn += 1
+        if not board.apply_move(move):
+            raise AssertionError("Validated batch move became illegal")
+
+    batch["final"] = {"side": _side_to_text(board.to_play)}
+    yield engine_turn, batch["final"], board
+
+
+def _run_analysis_positions(
     args: argparse.Namespace,
     *,
     engine_cmd: list[str],
     game_type: GameType,
 ) -> int:
+    batch = args.cli_cmd == "batch"
+    top_n = None if batch else args.top_n
+    noise = None if batch else args.analysis_wide_root_noise
+    if top_n is not None and top_n < 1:
+        return _fail("--top-n must be >= 1")
+    if args.visits is not None and args.visits < 1:
+        return _fail("--visits must be >= 1")
+    if noise is not None:
+        if args.visits is None:
+            return _fail("--analysis-wide-root-noise requires --visits")
+        if not 0.0 <= noise <= 5.0:
+            return _fail("--analysis-wide-root-noise must be between 0 and 5")
+
     records: list[dict] = []
     requests: list[dict] = []
-    jobs: dict[tuple[str, int], _AnalysisJob] = {}
-    for index, position_spec in enumerate(_iter_cli_positions(args.position)):
-        position = position_spec.rsplit("::", 1)[0]
-        position_started_at = time.monotonic()
-        request_id = str(index)
+    jobs: dict[str, _AnalysisJob] = {}
+
+    for index, position in enumerate(_iter_cli_positions(args.position)):
+        started_at = time.monotonic()
+        record = {"hexworld": None, "ok": False, "error": None}
+        records.append(record)
         try:
-            position, filter_moves = _parse_analyze_position_spec(position_spec)
-            board, _past_moves, _future_moves, canonical_url = _parse_analysis_position(
-                position,
-                game_type=game_type,
-            )
+            filter_moves = ()
+            if not batch and "::" in position:
+                position, raw_filter = position.rsplit("::", 1)
+                filter_moves = _parse_filter_move_stream(raw_filter)
+            board, moves, url = _parse_analysis_position(position, game_type=game_type, batch=batch)
+            request_id = str(len(requests) if batch else index)
             request, swap_transform = _analysis_request(
                 board,
                 request_id=request_id,
                 visits=args.visits,
                 filter_moves=filter_moves,
-                analysis_wide_root_noise=args.analysis_wide_root_noise,
+                analysis_wide_root_noise=noise,
             )
-        except ValueError as exc:
-            records.append(
-                {
-                    "hexworld": _input_hexworld_url(position, game_type),
-                    "ok": False,
-                    "error": str(exc),
-                    "meta": {
-                        "elapsed_ms": int(
-                            round((time.monotonic() - position_started_at) * 1000)
-                        )
-                    },
-                }
-            )
-            continue
-        record = {"hexworld": canonical_url, "ok": False, "error": None}
-        records.append(record)
-        requests.append(request)
-        jobs[request_id, len(request["moves"])] = (record, record, board, swap_transform, args.top_n)
-
-    if not requests:
-        return _emit_analysis_records(records, 0, False)
-
-    try:
-        elapsed_ms, had_error = _resolve_analysis_jobs(
-            requests,
-            jobs,
-            engine_cmd=engine_cmd,
-            visits=args.visits,
-        )
-    except OSError:
-        return _fail("Engine executable not found")
-    return _emit_analysis_records(records, elapsed_ms, had_error)
-
-
-def _run_batch_positions(
-    args: argparse.Namespace,
-    *,
-    engine_cmd: list[str],
-    game_type: GameType,
-) -> int:
-    records: list[dict] = []
-    requests: list[dict] = []
-    jobs: dict[tuple[str, int], _AnalysisJob] = {}
-
-    for position_input in _iter_cli_positions(args.position):
-        position_started_at = time.monotonic()
-        record = {
-            "hexworld": _input_hexworld_url(position_input, game_type),
-            "ok": False,
-            "error": None,
-        }
-        records.append(record)
-        try:
-            cursor_board, past_moves, future_moves, canonical_url = _parse_analysis_position(
-                position_input,
-                game_type=game_type,
-            )
-            all_moves = [*past_moves, *future_moves]
-            board = Board(cursor_board.n, game_type)
-            plies: list[dict] = []
-            batch: dict = {"plies": plies}
-            result = hexworld.terminal_result_from_text(position_input)
-            if result is not None:
-                batch["result"] = result
-            record.update(hexworld=canonical_url, batch=batch)
-
-            turns: dict[int, tuple[dict, Board]] = {}
-            engine_turn = 0
-            for ply, move in enumerate(all_moves, start=1):
-                row = {
-                    "ply": ply,
-                    "side": _side_to_text(move.side),
-                    "played": _move_to_text(move),
-                }
-                # Skip the pre-swap position so all analyzed turns use the same projection.
-                if move.kind != MoveKind.SWAP:
-                    if ply != 1:
-                        turns[engine_turn] = (row, board.copy())
-                    engine_turn += 1
-                plies.append(row)
-                if not board.apply_move(move):
-                    raise AssertionError("Validated batch move became illegal")
-
-            final_side = Side.RED if len(all_moves) % 2 == 0 else Side.BLUE
-            final = {"side": _side_to_text(final_side)}
-            batch["final"] = final
-            turns[engine_turn] = (final, board)
-            request_id = str(len(requests))
-            request, swap_transform = _analysis_request(board, request_id=request_id, visits=args.visits)
-            request["analyzeTurns"] = list(turns)
+            record["hexworld"] = url
+            if batch:
+                record["batch"] = {"plies": []}
+                result = hexworld.terminal_result_from_text(position)
+                if result is not None:
+                    record["batch"]["result"] = result
+                request["analyzeTurns"] = list(range(1, len(request["moves"]) + 1)) or [0]
+                turns = _batch_turns(board.n, game_type, moves, record["batch"])
+            else:
+                turns = [(len(request["moves"]), record, board)]
             requests.append(request)
-            for turn, (target, snapshot) in turns.items():
-                jobs[request_id, turn] = (record, target, snapshot, swap_transform, None)
+            jobs[request_id] = (record, turns, swap_transform)
         except ValueError as exc:
+            record["hexworld"] = _input_hexworld_url(position, game_type)
             record["error"] = str(exc)
-            record["meta"] = {
-                "elapsed_ms": int(round((time.monotonic() - position_started_at) * 1000))
-            }
+            record["meta"] = {"elapsed_ms": int(round((time.monotonic() - started_at) * 1000))}
 
     if not requests:
         return _emit_analysis_records(records, 0, False)
@@ -1029,6 +945,7 @@ def _run_batch_positions(
             jobs,
             engine_cmd=engine_cmd,
             visits=args.visits,
+            top_n=top_n,
         )
     except OSError:
         return _fail("Engine executable not found")
@@ -1155,35 +1072,10 @@ def run_cli(
 
     if engine_cmd is None:
         return _fail("Internal error: missing CLI engine command")
-    if args.cli_cmd == "analyze":
-        if args.top_n is not None and args.top_n < 1:
-            return _fail("--top-n must be >= 1")
-        if args.visits is not None and args.visits < 1:
-            return _fail("--visits must be >= 1")
-        if args.analysis_wide_root_noise is not None:
-            if args.visits is None:
-                return _fail("--analysis-wide-root-noise requires --visits")
-            if not math.isfinite(args.analysis_wide_root_noise) or not (
-                0.0 <= args.analysis_wide_root_noise <= 5.0
-            ):
-                return _fail("--analysis-wide-root-noise must be between 0 and 5")
-    elif args.cli_cmd == "batch":
-        if args.visits is not None and args.visits < 1:
-            return _fail("--visits must be >= 1")
-    else:
+    if args.cli_cmd not in ("analyze", "batch"):
         return _fail(f"Unknown cli command: {args.cli_cmd}")
 
     try:
-        if args.cli_cmd == "analyze":
-            return _run_analyze_positions(
-                args,
-                engine_cmd=engine_cmd,
-                game_type=game_type,
-            )
-        return _run_batch_positions(
-            args,
-            engine_cmd=engine_cmd,
-            game_type=game_type,
-        )
+        return _run_analysis_positions(args, engine_cmd=engine_cmd, game_type=game_type)
     except ValueError as exc:
         return _fail(str(exc))

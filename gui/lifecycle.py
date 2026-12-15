@@ -3,15 +3,11 @@ from __future__ import annotations
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Iterator, Optional, Sequence, Tuple
 
-from board import Side
-from engine import KataHexEngine, RawNNResult
+from engine import EngineMove, KataHexEngine, RawNNResult, engine_position_moves
 from gui.state import AnalysisModeTag, BatchKind, BatchRun
 
 if TYPE_CHECKING:
     from gui.core import GuiCore
-
-
-EngineMove = Tuple[Side, Optional[int], Optional[int]]
 
 
 class EngineLifecycle:
@@ -135,7 +131,7 @@ class EngineLifecycle:
         old_engine = core.engine
         old_size = core.board.n
         old_rev = core.board.rev
-        old_moves = core._engine_position_moves()
+        old_moves = engine_position_moves(core.board)
         old_side = core.map_side_to_engine(core.current_side())
         old_candidates = frozenset(state.candidate_selection.candidates)
         old_mode = state.mode
@@ -144,7 +140,7 @@ class EngineLifecycle:
         engine_changed = core.engine is not old_engine
         resized = core.board.n != old_size
         position_changed = engine_changed or resized or core.board.rev != old_rev
-        new_moves = core._engine_position_moves() if position_changed else old_moves
+        new_moves = engine_position_moves(core.board) if position_changed else old_moves
         if not batch and isinstance(state.mode, BatchRun):
             state.mode = AnalysisModeTag.LIVE
         if position_changed:
@@ -206,7 +202,7 @@ class EngineLifecycle:
         old_engine = core.engine
         core.engine = new_engine
         try:
-            self._play_moves(core._engine_position_moves())
+            self._play_moves(engine_position_moves(core.board))
         except Exception:
             core.engine = old_engine
             new_engine.close()

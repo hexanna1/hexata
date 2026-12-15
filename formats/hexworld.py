@@ -64,10 +64,6 @@ def _tokenize_moves(move_stream: str) -> List[str]:
     return toks
 
 
-def _other_side(side: Side) -> Side:
-    return Side.BLUE if side == Side.RED else Side.RED
-
-
 def opening_token_coords(moves: Sequence[Move]) -> Optional[Tuple[int, int]]:
     if len(moves) < 2:
         return None
@@ -82,6 +78,17 @@ def opening_token_coords(moves: Sequence[Move]) -> Optional[Tuple[int, int]]:
     return None
 
 
+def move_to_token(mv: Move) -> str:
+    match mv.kind:
+        case MoveKind.PLACE:
+            return coord_to_human(mv.col, mv.row)
+        case MoveKind.PASS:
+            return ":p"
+        case MoveKind.SWAP:
+            return ":s"
+    raise AssertionError(f"Unhandled move kind: {mv.kind}")
+
+
 def moves_to_hexworld_stream(moves: Sequence[Move]) -> str:
     out: List[str] = []
     opening = opening_token_coords(moves)
@@ -89,15 +96,7 @@ def moves_to_hexworld_stream(moves: Sequence[Move]) -> str:
         if idx == 0 and opening is not None:
             out.append(coord_to_human(*opening))
             continue
-        match mv.kind:
-            case MoveKind.PLACE:
-                out.append(coord_to_human(mv.col, mv.row))
-            case MoveKind.PASS:
-                out.append(":p")
-            case MoveKind.SWAP:
-                out.append(":s")
-            case _:
-                raise AssertionError(f"Unhandled move kind: {mv.kind}")
+        out.append(move_to_token(mv))
     return "".join(out)
 
 
@@ -207,15 +206,12 @@ def _apply_stream(
     all_moves: Sequence[Move],
 ) -> Tuple[List[Move], Side]:
     all_seen: List[Move] = list(all_moves)
-    out: List[Move] = []
     for tok in _tokenize_moves(stream):
+        if tok in IGNORED_HEXWORLD_TOKENS:
+            continue
         if tok == ":p":
             mv = Move.pass_(side=to_move)
-            out.append(mv)
-            all_seen.append(mv)
-            to_move = _other_side(to_move)
-            continue
-        if tok == ":s":
+        elif tok == ":s":
             if any(mv.kind == MoveKind.SWAP for mv in all_seen):
                 raise ValueError("Duplicate swap token ':s'")
             if len(all_seen) != 1:
@@ -226,29 +222,19 @@ def _apply_stream(
             if first.col is None or first.row is None:
                 raise ValueError("Bad opening move before swap")
             mv = Move.swap(side=to_move, col=first.col, row=first.row)
-            out.append(mv)
-            all_seen.append(mv)
-            to_move = _other_side(to_move)
-            continue
-        if tok in IGNORED_HEXWORLD_TOKENS:
-            # These tokens are part of the grammar, but Hexata currently has no
-            # player-identity result model; parse and ignore them. Ignored tokens
-            # do not consume turn/index in Hexata's move sequence view.
-            continue
-
-        col, row = cell_to_col_row(tok)
-        in_bounds = (
-            (1 <= col <= cols and 1 <= row <= rows)
-            if game_type == GameType.HEX
-            else game_type.in_bounds(cols, col, row)
-        )
-        if not in_bounds:
-            raise ValueError(f"Move {tok!r} out of bounds for size {cols}x{rows}")
-        mv = Move.place(side=to_move, col=col, row=row)
-        out.append(mv)
+        else:
+            col, row = cell_to_col_row(tok)
+            in_bounds = (
+                (1 <= col <= cols and 1 <= row <= rows)
+                if game_type == GameType.HEX
+                else game_type.in_bounds(cols, col, row)
+            )
+            if not in_bounds:
+                raise ValueError(f"Move {tok!r} out of bounds for size {cols}x{rows}")
+            mv = Move.place(side=to_move, col=col, row=row)
         all_seen.append(mv)
-        to_move = _other_side(to_move)
-    return out, to_move
+        to_move = to_move.other()
+    return all_seen[len(all_moves):], to_move
 
 
 def parse_hexworld_state(

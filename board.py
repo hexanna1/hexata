@@ -13,6 +13,9 @@ class Side(IntEnum):
     RED = 0
     BLUE = 1
 
+    def other(self) -> Side:
+        return Side.BLUE if self == Side.RED else Side.RED
+
 
 class MoveKind(Enum):
     PLACE = "place"
@@ -59,6 +62,14 @@ class Move:
     side: Side
     col: Optional[int]
     row: Optional[int]
+
+    @property
+    def label(self) -> str:
+        if self.kind == MoveKind.PASS:
+            return "pass"
+        if self.kind == MoveKind.SWAP:
+            return "swap"
+        return coord_to_human(self.col, self.row)
 
     @staticmethod
     def place(side: Side, col: int, row: int) -> "Move":
@@ -132,8 +143,6 @@ class Board:
         return self.in_bounds(col, row) and self.get(col, row) < 0
 
     def place(self, side: Side, col: int, row: int) -> bool:
-        if not self.in_bounds(col, row):
-            return False
         if not self.is_empty(col, row):
             return False
 
@@ -149,9 +158,13 @@ class Board:
         self._bump_rev()
         return True
 
-    @staticmethod
-    def _flip_side(side: Side) -> Side:
-        return Side.BLUE if side == Side.RED else Side.RED
+    @property
+    def to_play(self) -> Side:
+        return self.history[-1].side.other() if self.history else Side.RED
+
+    @property
+    def swap_active(self) -> bool:
+        return len(self.history) >= 2 and self.history[1].kind == MoveKind.SWAP
 
     def swap_move(self, side: Side) -> bool:
         if len(self.history) != 1:
@@ -162,7 +175,7 @@ class Board:
         if first.col is None or first.row is None:
             return False
 
-        swapped_side = self._flip_side(first.side)
+        swapped_side = first.side.other()
         if side != swapped_side:
             return False
 
@@ -202,7 +215,7 @@ class Board:
                 return False
             self.history.pop()
             self.occ[self._idx(first.col, first.row)] = -1
-            restored_side = self._flip_side(first.side)
+            restored_side = first.side.other()
             self.occ[self._idx(mv.col, mv.row)] = int(restored_side)
             self.history[0] = Move.place(side=restored_side, col=mv.col, row=mv.row)
         self._bump_rev()

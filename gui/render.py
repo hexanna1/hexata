@@ -494,7 +494,7 @@ class GuiRenderer:
     ) -> list[tuple[int, int, int, float]]:
         points: list[tuple[int, int, int, float]] = []
         for ply, key in enumerate(prefix_keys, start=1):
-            side_to_play = self.core.flip_side(moves[ply - 1].side)
+            side_to_play = moves[ply - 1].side.other()
             best_wr = self._eval_graph_best_reply_winrate(key)
             if best_wr is None:
                 continue
@@ -745,7 +745,7 @@ class GuiRenderer:
         for cell in pv:
             if self.board.is_empty(*cell):
                 self.draw_ghost_cell(cell, side)
-            side = self.core.flip_side(side)
+            side = side.other()
 
     def draw_pv_numbers(self, pv: Tuple[Tuple[int, int], ...]) -> None:
         for idx, cell in enumerate(pv[1:], start=2):
