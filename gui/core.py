@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 from itertools import zip_longest
-from typing import Callable, NoReturn, Optional, Sequence, Tuple
+from typing import NoReturn, Optional, Sequence, Tuple
 
 from board import (
     MAX_BOARD_SIZE,
@@ -18,8 +18,8 @@ from engine import KataHexEngine
 from formats import flexible_moves, hexata, hexworld
 from gui.analysis import GuiCoreAnalysisMixin
 from gui.lifecycle import EngineLifecycle
-from gui.state import EditSnapshot, SessionState
-from history_tree import HistoryNode, MoveTree
+from gui.state import EditRecord, SessionState
+from history_tree import HistoryNode, MoveTree, TreeEdit
 
 DEFAULT_ANALYZE_INTERVAL_CS = 15
 
@@ -44,13 +44,13 @@ class MovelistRow:
 class MovelistView:
     rows: tuple[MovelistRow, ...]
     widths: dict[int, int]
-    by_id: dict[int, MovelistCell]
+    by_node: dict[HistoryNode, MovelistCell]
     path: list[MovelistCell]
 
     def focus(self, tree: MoveTree) -> None:
         for cell in self.path:
             cell.played = False
-        self.path = [self.by_id[node.id] for node in tree.current_path_nodes()]
+        self.path = [self.by_node[node] for node in tree.path_to(tree.cursor)]
         for cell in self.path:
             cell.played = True
 
@@ -100,7 +100,7 @@ class GuiCore(GuiCoreAnalysisMixin):
         return self.session.tree.visible_line_moves()
 
     def current_ply(self) -> int:
-        return self.session.tree.current_ply()
+        return len(self.board.history)
 
     def next_mainline_move(self) -> Optional[Move]:
         return self.session.tree.next_mainline_move()
@@ -109,84 +109,49 @@ class GuiCore(GuiCoreAnalysisMixin):
         return self.session.tree.variation_moves()
 
     # -------------------- edit history --------------------
-    def _take_edit_snapshot(self) -> EditSnapshot:
-        selection = self.session.analysis.candidate_selection
-        return self.session.tree.snapshot(), tuple(sorted(selection.candidates))
-
-    def _rebuild_board_from_moves(self, moves: Sequence[Move]) -> None:
-        self.board.clear()
-        for mv in moves:
-            if not self.board.apply_move(mv):
-                raise AssertionError(f"Illegal move while rebuilding board: {mv}")
-
-    @staticmethod
-    def _path_moves_to(tree: MoveTree, cursor: HistoryNode) -> tuple[Move, ...]:
-        moves: list[Move] = []
-        node = cursor
-        while node.parent is not None:
-            if node.move is None:
-                raise AssertionError("History tree node missing move")
-            moves.append(node.move)
-            node = node.parent
-        if node is not tree.root:
-            raise AssertionError("Cursor does not belong to target tree")
-        moves.reverse()
-        return tuple(moves)
-
-    @staticmethod
-    def _materialize_position(
-        moves: Sequence[Move], board_size: int, game_type: GameType
+    def _board_at(
+        self, tree: MoveTree, cursor: Optional[HistoryNode] = None, *, size: Optional[int] = None
     ) -> Board:
-        probe = Board(board_size, game_type)
-        for mv in moves:
-            if not probe.apply_move(mv):
-                raise AssertionError(f"Illegal move while materializing tree: {mv}")
-        return probe
+        board = Board(self.board.n if size is None else size, self.engine.game_type)
+        for node in tree.path_to(tree.cursor if cursor is None else cursor):
+            if not board.apply_move(node.move):
+                raise AssertionError(f"Illegal move while materializing tree: {node.move}")
+        return board
 
-    def _install_position(
-        self,
-        tree: MoveTree,
-        *,
-        cursor: Optional[HistoryNode] = None,
-        board_size: Optional[int] = None,
-        candidates: Optional[Sequence[Tuple[int, int]]] = None,
-    ) -> None:
-        """Install logical state inside a lifecycle.position_change scope."""
-        target_board_size = self.board.n if board_size is None else board_size
-        target_cursor = tree.cursor if cursor is None else cursor
-        new_path = self._path_moves_to(tree, target_cursor)
-        target_board = self._materialize_position(
-            new_path, target_board_size, self.engine.game_type
-        )
-        if candidates is not None and any(
-            not target_board.is_empty(*candidate) for candidate in candidates
-        ):
+    def _restore_position(self, board: Board, candidates: frozenset[Tuple[int, int]]) -> None:
+        if any(not board.is_empty(*candidate) for candidate in candidates):
             raise AssertionError("Candidate is not empty in target position")
+        if (
+            board.n != self.board.n
+            or board.game_type != self.board.game_type
+            or board.history != self.board.history
+        ):
+            self.board.replace_position(board)
+        selection = self.session.analysis.candidate_selection
+        selection.candidates.clear()
+        selection.candidates.update(candidates)
+        selection.root_key = None
 
-        position_changed = (
-            target_board_size != self.board.n
-            or self.engine.game_type != self.board.game_type
-            or new_path != tuple(self.current_path_moves())
-        )
-        self.session.tree = tree
-        tree.cursor = target_cursor
-        if position_changed:
-            self.board.replace_position(target_board)
-        if candidates is not None:
-            selection = self.session.analysis.candidate_selection
-            selection.candidates.clear()
-            selection.candidates.update(candidates)
-            selection.root_key = None
+    def _move_cursor(self, target: HistoryNode) -> None:
+        tree = self.session.tree
+        if target is tree.cursor.parent:
+            if not self.board.undo():
+                raise AssertionError("Cannot undo current move")
+        elif target.parent is tree.cursor:
+            if not self.board.apply_move(target.move):
+                raise AssertionError(f"Illegal child move: {target.move}")
+        else:
+            self.board.replace_position(self._board_at(tree, target))
+        tree.cursor = target
 
-    def _commit_cursor(self, cursor: HistoryNode) -> None:
+    def _commit_edit(self, edit: TreeEdit, board: Optional[Board] = None) -> bool:
         with self.lifecycle.position_change():
-            self._install_position(self.session.tree, cursor=cursor)
-
-    def _commit_edit(self, tree: MoveTree, before: EditSnapshot) -> None:
-        with self.lifecycle.position_change():
-            self._install_position(tree)
-        self.session.edit_undo.append(before)
-        self.session.edit_redo.clear()
+            candidates = self.session.analysis.candidate_selection.candidates
+            self.session.edit_undo.append((edit, frozenset(candidates)))
+            self.session.edit_redo.clear()
+            if board is not None:
+                self.board.replace_position(board)
+        return True
 
     def _reset_session(
         self,
@@ -198,56 +163,42 @@ class GuiCore(GuiCoreAnalysisMixin):
         with self.lifecycle.position_change():
             if engine is not None:
                 self.engine = engine
-            self._install_position(tree, board_size=size, candidates=())
+            board = self._board_at(tree, size=size)
+            self._restore_position(board, frozenset())
+            self.session.tree = tree
             if size is not None:
                 self.session.pending_size = size
             self.clear_all_cached_analysis()
             self.session.edit_undo.clear()
             self.session.edit_redo.clear()
 
-    def _edit_tree(self, edit: Callable[[MoveTree], bool]) -> bool:
-        before = self._take_edit_snapshot()
-        tree = before[0].restore()
-        if not edit(tree):
+    def _reverse_edit(self, source: list[EditRecord], target: list[EditRecord]) -> bool:
+        if not source:
             return False
-        self._commit_edit(tree, before)
-        return True
-
-    def _restore_edit_state(self, snap: EditSnapshot) -> None:
-        tree, candidates = snap
         with self.lifecycle.position_change():
-            self._install_position(tree.restore(), candidates=candidates)
+            edit, candidates = source.pop()
+            target.append((edit, frozenset(self.session.analysis.candidate_selection.candidates)))
+            edit.reverse()
+            tree = self.session.tree
+            self._restore_position(self._board_at(tree), candidates)
+        return True
 
     def undo_edit(self) -> bool:
-        if not self.session.edit_undo:
-            return False
-        target = self.session.edit_undo[-1]
-        current = self._take_edit_snapshot()
-        self._restore_edit_state(target)
-        self.session.edit_undo.pop()
-        self.session.edit_redo.append(current)
-        return True
+        return self._reverse_edit(self.session.edit_undo, self.session.edit_redo)
 
     def redo_edit(self) -> bool:
-        if not self.session.edit_redo:
-            return False
-        target = self.session.edit_redo[-1]
-        current = self._take_edit_snapshot()
-        self._restore_edit_state(target)
-        self.session.edit_redo.pop()
-        self.session.edit_undo.append(current)
-        return True
+        return self._reverse_edit(self.session.edit_redo, self.session.edit_undo)
 
     # -------------------- board and engine sync --------------------
     def _assert_never(self, value: MoveKind) -> NoReturn:
         raise AssertionError(f"Unhandled move kind: {value}")
 
     @staticmethod
-    def _first_illegal_move_index(board: Board, moves: Sequence[Move]) -> Optional[int]:
+    def _apply_legal_prefix(board: Board, moves: Sequence[Move]) -> int:
         for i, mv in enumerate(moves):
             if not board.apply_move(mv):
                 return i
-        return None
+        return len(moves)
 
     def move_coords(self, mv: Move) -> Optional[Tuple[int, int]]:
         match mv.kind:
@@ -300,9 +251,6 @@ class GuiCore(GuiCoreAnalysisMixin):
         except ValueError:
             return None
 
-    def _install_imported_tree(self, size: int, tree: MoveTree) -> None:
-        self._reset_session(tree, size=size)
-
     def _url_game_type_error(self, text: str) -> Optional[str]:
         url_game_type = hexworld.url_game_type(text)
         if url_game_type is None or url_game_type == self.board.game_type:
@@ -330,18 +278,16 @@ class GuiCore(GuiCoreAnalysisMixin):
 
         all_moves = past_moves + future_moves_parsed
         probe = Board(size, self.board.game_type)
-        illegal_index = self._first_illegal_move_index(probe, all_moves)
-        if illegal_index is not None:
-            mv = all_moves[illegal_index]
+        applied = self._apply_legal_prefix(probe, all_moves)
+        if applied < len(all_moves):
+            mv = all_moves[applied]
             if mv.kind == MoveKind.PLACE:
                 return f"HexWorld illegal/duplicate move: {mv.label}"
             if mv.kind == MoveKind.SWAP:
                 return "HexWorld illegal swap token placement"
             return "HexWorld illegal move"
 
-        tree = MoveTree()
-        tree.rebuild_from_line(past_moves, future_moves_parsed)
-        self._install_imported_tree(size, tree)
+        self._reset_session(MoveTree(past_moves, future_moves_parsed), size=size)
         return None
 
     def is_swapped_stone_index(self, idx: int) -> bool:
@@ -378,7 +324,7 @@ class GuiCore(GuiCoreAnalysisMixin):
         if size_error is not None:
             return size_error
 
-        self._install_imported_tree(size, tree)
+        self._reset_session(tree, size=size)
         return None
 
     def load_flexible_move_format(self, text: str) -> Optional[str]:
@@ -389,9 +335,7 @@ class GuiCore(GuiCoreAnalysisMixin):
         except ValueError as exc:
             return f"Flexible move format parse failed: {exc}"
 
-        tree = MoveTree()
-        tree.rebuild_from_line(moves, [])
-        self._install_imported_tree(self.board.n, tree)
+        self._reset_session(MoveTree(moves), size=self.board.n)
         return None
 
     def load_alternate_y_move_format(self, text: str) -> Optional[str]:
@@ -404,16 +348,15 @@ class GuiCore(GuiCoreAnalysisMixin):
         except ValueError as exc:
             return f"Alternate Y move format parse failed: {exc}"
 
-        tree = MoveTree()
-        tree.rebuild_from_line(moves, [])
-        self._install_imported_tree(self.board.n, tree)
+        self._reset_session(MoveTree(moves), size=self.board.n)
         return None
 
     # -------------------- move navigation and editing --------------------
     def go_to_node(self, node: HistoryNode) -> bool:
         if node is self.session.tree.cursor:
             return False
-        self._commit_cursor(node)
+        with self.lifecycle.position_change():
+            self._move_cursor(node)
         return True
 
     def new_game(self) -> None:
@@ -427,82 +370,62 @@ class GuiCore(GuiCoreAnalysisMixin):
 
     def go_sibling(self, direction: int) -> bool:
         target = self.session.tree.sibling_cursor(direction)
-        if target is None:
-            return False
-        self._commit_cursor(target)
-        return True
+        return target is not None and self.go_to_node(target)
 
     def shift_branch(self, direction: int) -> bool:
-        return self._edit_tree(
-            lambda tree: tree.shift_current_branch(direction),
-        )
+        edit = TreeEdit(self.session.tree)
+        if not edit.shift_current_branch(direction):
+            return False
+        return self._commit_edit(edit)
 
-    def _cursor_after_steps(self, count: int, *, forward: bool) -> Optional[HistoryNode]:
+    def _step(self, count: int, *, forward: bool) -> bool:
         node = self.session.tree.cursor
-        start = node
         for _ in range(count):
             next_node = node.preferred_child if forward else node.parent
             if next_node is None:
                 break
             node = next_node
-        return None if node is start else node
+        return self.go_to_node(node)
 
     def step_back_n(self, count: int) -> bool:
-        if count <= 0 or self.current_ply() <= 0:
-            return False
-        target = self._cursor_after_steps(count, forward=False)
-        if target is None:
-            return False
-        self._commit_cursor(target)
-        return True
+        return self._step(count, forward=False)
 
     def step_forward_n(self, count: int) -> bool:
-        if count <= 0 or self.next_mainline_move() is None:
-            return False
-        target = self._cursor_after_steps(count, forward=True)
-        if target is None:
-            return False
-        self._commit_cursor(target)
-        return True
+        return self._step(count, forward=True)
 
     def go_first(self) -> bool:
-        return self.step_back_n(self.current_ply())
+        return self.go_to_node(self.session.tree.root)
 
     def go_last(self) -> bool:
-        return self.step_forward_n(len(self.mainline_tail_moves()))
+        return self.go_to_node(self.session.tree.cursor.mainline_end())
 
     def go_to_ply(self, ply: int) -> bool:
-        max_ply = len(self.visible_line_moves())
-        target = max(0, min(ply, max_ply))
-        current = self.current_ply()
-        if target < current:
-            return self.step_back_n(current - target)
-        if target > current:
-            return self.step_forward_n(target - current)
-        return False
+        delta = ply - self.current_ply()
+        return self._step(abs(delta), forward=delta > 0)
 
     def delete_tail(self) -> bool:
-        if self.next_mainline_move() is not None:
-            return self._edit_tree(
-                lambda tree: tree.delete_selected_tail(),
-            )
-        if self.current_ply() <= 0:
+        tree = self.session.tree
+        node = tree.cursor.preferred_child or tree.cursor
+        if node is tree.root:
             return False
-        return self._edit_tree(
-            lambda tree: tree.delete_cursor_node(),
-        )
+        edit = TreeEdit(tree)
+        board = None
+        if node is tree.cursor:
+            board = self.board.copy()
+            if not board.undo():
+                raise AssertionError("Cannot delete current move")
+            tree.cursor = node.parent
+        edit.remove(node)
+        return self._commit_edit(edit, board)
 
     def _play_line(self, moves: Sequence[Move]) -> bool:
-        def play(tree: MoveTree) -> bool:
-            probe = self.board.copy()
-            start = tree.cursor
-            for move in moves:
-                if not probe.apply_move(move):
-                    break
-                tree.add_or_select_child(move)
-            return tree.cursor is not start
-
-        return self._edit_tree(play)
+        board = self.board.copy()
+        applied = self._apply_legal_prefix(board, moves)
+        if not applied:
+            return False
+        edit = TreeEdit(self.session.tree)
+        edit.play_line(moves[:applied])
+        return self._commit_edit(edit, board)
 
     def try_play_moves(self, moves: Sequence[Tuple[int, int]]) -> bool:
         if not moves or not self.board.is_empty(*moves[0]):
@@ -530,13 +453,7 @@ class GuiCore(GuiCoreAnalysisMixin):
         first = self.applied_history()[0]
         return self._play_line([Move.swap(self.current_side(), first.col, first.row)])
 
-    def _update_swap_children_for_opening(self, node: HistoryNode, col: int, row: int) -> None:
-        for child in node.children:
-            if child.move.kind != MoveKind.SWAP:
-                continue
-            child.move = Move.swap(side=child.move.side, col=col, row=row)
-
-    def _prune_invalid_descendants(self, node: HistoryNode, board: Board) -> None:
+    def _prune_invalid_descendants(self, edit: TreeEdit, node: HistoryNode, board: Board) -> None:
         stack: list[tuple[HistoryNode, Board]] = [(node, board)]
         while stack:
             parent, parent_board = stack.pop()
@@ -544,12 +461,13 @@ class GuiCore(GuiCoreAnalysisMixin):
             for i, child in enumerate(children, 1):
                 probe = parent_board if i == len(children) else parent_board.copy()
                 if not probe.apply_move(child.move):
-                    parent.remove_child(child)
+                    edit.remove(child)
                     continue
                 stack.append((child, probe))
 
     def try_drag_move(self, idx: int, src: Tuple[int, int], col: int, row: int) -> bool:
-        path_nodes = self.session.tree.current_path_nodes()
+        tree = self.session.tree
+        path_nodes = tree.path_to(tree.cursor)
         if idx < 0 or idx >= len(path_nodes):
             return False
         mv = self.applied_history()[idx]
@@ -560,41 +478,27 @@ class GuiCore(GuiCoreAnalysisMixin):
         if not self.board.is_empty(col, row):
             return False
 
-        if path_nodes[idx].move.kind != MoveKind.PLACE:
+        edit_node = path_nodes[idx]
+        if edit_node.move.kind != MoveKind.PLACE:
             return False
 
         target_col, target_row = (row, col) if idx == 0 and self.swap_transpose_active() else (col, row)
-        new_move = Move.place(side=path_nodes[idx].move.side, col=target_col, row=target_row)
-        before = self._take_edit_snapshot()
-        tree = before[0].restore()
-        cloned_path = tree.current_path_nodes()
-        edit_node = cloned_path[idx]
-        parent = edit_node.parent
-        existing = None if parent is None else tree.find_child(parent, new_move)
-
-        probe = Board(self.board.n, self.board.game_type)
-        prefix_moves = [node.move for node in cloned_path[:idx]] + [new_move]
-        if self._first_illegal_move_index(probe, prefix_moves) is not None:
+        new_move = Move.place(side=edit_node.move.side, col=target_col, row=target_row)
+        probe = self._board_at(tree, edit_node.parent)
+        if not probe.apply_move(new_move):
             return False
 
-        edit_node.move = new_move
+        edit = TreeEdit(tree)
+        existing = edit_node.parent.find_child(new_move)
+        edit.replace_move(edit_node, new_move)
         if idx == 0:
-            self._update_swap_children_for_opening(edit_node, target_col, target_row)
-        edited_tail_moves = [node.move for node in cloned_path[idx + 1 :]]
-        merge_root = edit_node
-        if existing is not None and existing is not edit_node:
-            merge_root = tree.merge_equivalent_siblings(edit_node, existing)
-        self._prune_invalid_descendants(merge_root, probe)
-
-        cursor = merge_root
-        for mv in edited_tail_moves:
-            next_node = tree.find_child(cursor, mv)
-            if next_node is None:
-                break
-            cursor = next_node
-        tree.cursor = cursor
-        self._commit_edit(tree, before)
-        return True
+            for child in edit_node.children:
+                if child.move.kind == MoveKind.SWAP:
+                    edit.replace_move(child, Move.swap(child.move.side, target_col, target_row))
+        if existing is not None:
+            edit_node = edit.merge_equivalent_siblings(edit_node, existing)
+        self._prune_invalid_descendants(edit, edit_node, probe)
+        return self._commit_edit(edit, self._board_at(tree))
 
     def apply_pending_size(self) -> bool:
         if self.session.pending_size == self.board.n:
@@ -629,10 +533,10 @@ class GuiCore(GuiCoreAnalysisMixin):
                 keys.append(self._append_cache_key(states, probe.history[-1]))
         return EvalGraphData(moves=tuple(moves), prefix_keys=tuple(keys))
 
-    def _movelist_lane_offsets(self) -> dict[int, int]:
+    def _movelist_lane_offsets(self) -> dict[HistoryNode, int]:
         # Pack siblings using only the left and right edges at each depth.
-        contours: dict[int, deque[tuple[int, int]]] = {}
-        offsets: dict[int, int] = {}
+        contours: dict[HistoryNode, deque[tuple[int, int]]] = {}
+        offsets: dict[HistoryNode, int] = {}
         stack: list[tuple[HistoryNode, bool]] = [(self.session.tree.root, False)]
         while stack:
             current, expanded = stack.pop()
@@ -641,15 +545,11 @@ class GuiCore(GuiCoreAnalysisMixin):
                 for child in reversed(current.children):
                     stack.append((child, False))
                 continue
-            packed: deque[tuple[int, int]] = deque()
-            for child in current.children:
-                incoming = contours.pop(child.id)
-                if not packed:
-                    offsets[child.id] = 0
-                    packed = incoming
-                    continue
+            packed = contours.pop(current.children[0]) if current.children else deque()
+            for child in current.variation_children():
+                incoming = contours.pop(child)
                 shift = max(right - left for (_, right), (left, _) in zip(packed, incoming))
-                offsets[child.id] = shift
+                offsets[child] = shift
                 merged: deque[tuple[int, int]] = deque()
                 for existing, added in zip_longest(packed, incoming):
                     if added is None:
@@ -660,37 +560,37 @@ class GuiCore(GuiCoreAnalysisMixin):
                         merged.append((existing[0], added[1] + shift))
                 packed = merged
             packed.appendleft((0, 1))
-            contours[current.id] = packed
+            contours[current] = packed
         return offsets
 
     def build_movelist_view(self) -> MovelistView:
         tree = self.session.tree
         offsets = self._movelist_lane_offsets()
-        by_id: dict[int, MovelistCell] = {}
+        by_node: dict[HistoryNode, MovelistCell] = {}
         row_cells: list[list[MovelistCell]] = []
         lane_widths: dict[int, int] = {}
-        stack = [(child, 0, offsets[child.id]) for child in reversed(tree.root.children)]
+        stack = [(child, 0, offsets.get(child, 0)) for child in reversed(tree.root.children)]
         while stack:
             node, row, lane = stack.pop()
             label = node.move.label
             cell = MovelistCell(node, lane, label, node.move.side)
-            by_id[node.id] = cell
+            by_node[node] = cell
             if row == len(row_cells):
                 row_cells.append([])
             row_cells[row].append(cell)
             lane_widths[lane] = max(lane_widths.get(lane, 0), len(label))
             for child in reversed(node.children):
-                stack.append((child, row + 1, lane + offsets[child.id]))
+                stack.append((child, row + 1, lane + offsets.get(child, 0)))
 
         lane_starts = {}
         x = 0
         for lane in range(max(lane_widths, default=-1) + 1):
             lane_starts[lane] = x
             x += lane_widths.get(lane, 0) + 1
-        for cell in by_id.values():
+        for cell in by_node.values():
             cell.column = lane_starts[cell.column]
         widths = {lane_starts[lane]: width for lane, width in lane_widths.items()}
         rows = tuple(MovelistRow(i, tuple(cells)) for i, cells in enumerate(row_cells, 1))
-        view = MovelistView(rows, widths, by_id, [])
+        view = MovelistView(rows, widths, by_node, [])
         view.focus(tree)
         return view

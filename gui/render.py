@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Callable, Iterable, List, Optional, Protocol, Tuple
+from typing import Callable, Iterable, List, Optional, Tuple
 
 import pygame
 import pygame.freetype
@@ -19,7 +19,7 @@ from board import (
 )
 from gui.analysis import AnalysisSnapshot
 from gui.core import GuiCore, MovelistView
-from gui.state import SessionState, StoneDrag
+from gui.state import SessionState, UiState
 from history_tree import HistoryNode
 
 RED = (220, 60, 60)
@@ -81,21 +81,6 @@ GRAPH_LABEL_PAD = 6
 GRAPH_EDGE_PAD = 2
 GRAPH_PAD = 0
 GRAPH_ELO_CLAMP = 1000.0
-
-
-class UiPrefsLike(Protocol):
-    show_move_numbers: bool
-    show_elo: bool
-
-
-class UiStateLike(Protocol):
-    drag_move: Optional[StoneDrag]
-    show_help: bool
-    prefs: UiPrefsLike
-    show_engine_debug: bool
-    speed_vps: Optional[float]
-    current_engine_name: Optional[str]
-    has_multiple_engines: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,7 +312,7 @@ class GuiRenderer:
         self.text = TextRenderer()
         self._eval_graph_sig: Optional[tuple] = None
         self._eval_graph_data: Optional[tuple[tuple[Move, ...], tuple[bytes, ...]]] = None
-        self._movelist_tree = None
+        self._movelist_sig = None
         self._movelist_cursor = None
         self._movelist_view = None
         self._frozen_pv_sig: Optional[Tuple[Optional[Tuple[int, int]], int, int]] = None
@@ -757,7 +742,7 @@ class GuiRenderer:
 
     def draw_analysis_text(
         self,
-        ui: UiStateLike,
+        ui: UiState,
         analysis: AnalysisSnapshot,
         show_prior: bool,
         show_coords: bool,
@@ -891,7 +876,7 @@ class GuiRenderer:
                     ly = rect.bottom - line_h - GRAPH_EDGE_PAD
                 self.text.hud_small.blit_line(label, RED, lx, ly)
 
-    def eval_graph_rect(self, ui: UiStateLike) -> Optional[pygame.Rect]:
+    def eval_graph_rect(self, ui: UiState) -> Optional[pygame.Rect]:
         if ui.show_engine_debug:
             return None
         x0 = self.layout.board_px_w
@@ -902,7 +887,7 @@ class GuiRenderer:
         graph_top = self.screen.get_height() - graph_h - GRAPH_PAD
         return pygame.Rect(x0, graph_top, PANEL_W, self.screen.get_height() - graph_top)
 
-    def eval_graph_ply_at(self, mx: int, my: int, ui: UiStateLike) -> Optional[int]:
+    def eval_graph_ply_at(self, mx: int, my: int, ui: UiState) -> Optional[int]:
         rect = self.eval_graph_rect(ui)
         if rect is None or not rect.collidepoint(mx, my):
             return None
@@ -925,10 +910,8 @@ class GuiRenderer:
     def get_eval_graph_data(self) -> tuple[tuple[Move, ...], tuple[bytes, ...]]:
         # Crossing a swap rewrites the opening even on the same line.
         tree = self.session.tree
-        leaf = tree.cursor
-        while leaf.preferred_child is not None:
-            leaf = leaf.preferred_child
-        sig = (tree, leaf.id, self.core.swap_active())
+        leaf = tree.cursor.mainline_end()
+        sig = (tree, tree.rev, leaf, self.core.swap_active())
         if self._eval_graph_sig != sig or self._eval_graph_data is None:
             graph_data = self.core.build_eval_graph_data()
             self._eval_graph_sig = sig
@@ -937,8 +920,9 @@ class GuiRenderer:
 
     def get_movelist_view(self) -> MovelistView:
         tree = self.session.tree
-        if self._movelist_tree is not tree:
-            self._movelist_tree = tree
+        sig = (tree, tree.rev)
+        if self._movelist_sig != sig:
+            self._movelist_sig = sig
             self._movelist_view = self.core.build_movelist_view()
         elif self._movelist_cursor is not tree.cursor:
             self._movelist_view.focus(tree)
@@ -954,7 +938,7 @@ class GuiRenderer:
         start = focus_row - (max_lines // 2)
         return max(0, min(start, total_rows - max_lines))
 
-    def _movelist_layout(self, ui: UiStateLike) -> tuple[pygame.Rect, list[MovelistItem]]:
+    def _movelist_layout(self, ui: UiState) -> tuple[pygame.Rect, list[MovelistItem]]:
         x0 = self.layout.board_px_w
         pad = 12
         y = 36
@@ -1033,7 +1017,7 @@ class GuiRenderer:
             y += line_h
         return content_clip_rect, items
 
-    def movelist_node_at(self, mx: int, my: int, ui: UiStateLike) -> Optional[HistoryNode]:
+    def movelist_node_at(self, mx: int, my: int, ui: UiState) -> Optional[HistoryNode]:
         if mx < self.layout.board_px_w:
             return None
         clip, items = self._movelist_layout(ui)
@@ -1049,7 +1033,7 @@ class GuiRenderer:
                 return item.node
         return None
 
-    def draw_movelist_panel(self, ui: UiStateLike) -> None:
+    def draw_movelist_panel(self, ui: UiState) -> None:
         x0 = self.layout.board_px_w
         pygame.draw.rect(self.screen, SURFACE_PANEL, pygame.Rect(x0, 0, PANEL_W, self.screen.get_height()))
         self.blit_segments(x0 + 12, 10, [("Moves", TEXT_ON_LIGHT)], use_small=False)
@@ -1092,7 +1076,7 @@ class GuiRenderer:
 
         pygame.draw.line(self.screen, LINE, (x0, 0), (x0, self.screen.get_height()), 1)
 
-    def _hud_parts(self, ui: UiStateLike, analysis: AnalysisSnapshot) -> List[Tuple[str, Tuple[int, int, int]]]:
+    def _hud_parts(self, ui: UiState, analysis: AnalysisSnapshot) -> List[Tuple[str, Tuple[int, int, int]]]:
         turn_side = self.core.current_side()
         turn_color = RED if turn_side == Side.RED else BLUE
         turn_name = "Red" if turn_side == Side.RED else "Blue"
@@ -1132,7 +1116,7 @@ class GuiRenderer:
                 parts += [(" ", TEXT_ON_LIGHT), (f"({vv})", TEXT_ON_LIGHT)]
         return parts
 
-    def draw_hud(self, ui: UiStateLike, analysis: AnalysisSnapshot) -> None:
+    def draw_hud(self, ui: UiState, analysis: AnalysisSnapshot) -> None:
         pygame.draw.rect(self.screen, SURFACE_BG, pygame.Rect(0, 0, self.screen.get_width(), HUD_H))
         parts = self._hud_parts(ui, analysis)
         self.blit_segments(12, 10, parts, use_small=False)
@@ -1140,7 +1124,7 @@ class GuiRenderer:
         help_line = "space:analysis • ,:play best • +/-/enter:size • ?:help"
         self.text.hud_small.blit_line(help_line, TEXT_ON_LIGHT, 12, 32)
 
-    def draw_top_right_status(self, ui: UiStateLike) -> None:
+    def draw_top_right_status(self, ui: UiState) -> None:
         awrn = f"{self.session.analysis.wide_root_noise:.2f}".rstrip("0").rstrip(".")
         awrn_text = f"AWRN {awrn}"
         awrn_w = self.text.hud_small.get_rect(awrn_text).width
@@ -1210,7 +1194,7 @@ class GuiRenderer:
 
     def draw_frame(
         self,
-        ui: UiStateLike,
+        ui: UiState,
         hover_cell: Optional[Tuple[int, int]],
         show_prior: bool,
         show_coords: bool,

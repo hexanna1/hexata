@@ -914,6 +914,7 @@ class GuiCoreTests(unittest.TestCase):
         core.try_play_move(1, 2)
         core.try_play_move(4, 2)
 
+        original = core.build_hexata_format()
         did = core.try_drag_move(1, (4, 1), 3, 1)
 
         self.assertTrue(did)
@@ -923,6 +924,14 @@ class GuiCoreTests(unittest.TestCase):
         self.assertEqual(self._history_coords(core), [(1, 1)])
         self.assertEqual(self._future_coords(core), [(2, 1), (1, 2), (2, 2)])
         self.assertEqual(self._variation_coords(core), [(3, 1)])
+
+        merged = core.build_hexata_format()
+        self.assertTrue(core.undo_edit())
+        self.assertEqual(core.build_hexata_format(), original)
+        self._assert_tree_state(core)
+        self.assertTrue(core.redo_edit())
+        self.assertEqual(core.build_hexata_format(), merged)
+        self._assert_tree_state(core)
 
         self.assertTrue(core.try_play_move(3, 1))
         self.assertTrue(core.step_forward_n(2))

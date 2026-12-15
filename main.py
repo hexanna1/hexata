@@ -16,8 +16,7 @@ from board import (
     GameType,
 )
 from cli import add_cli_arguments, run_cli
-from engine import KataHexEngine
-from gui.app import EngineProfile, UiPrefs, run_gui
+from config import EngineProfile, UiPrefs, select_engine_index
 
 
 def _expand_cmd(cmd_str: str) -> list[str]:
@@ -85,26 +84,6 @@ def _engine_profiles_from_parser(parser: configparser.ConfigParser) -> tuple[Eng
         ):
             raise ValueError(f"Unknown engine.{game_type.value}.default in config.ini: {default_name}")
     return tuple(profiles)
-
-
-def _select_engine_profile(
-    profiles: tuple[EngineProfile, ...],
-    *,
-    game_type: GameType,
-    requested_name: str | None = "",
-) -> EngineProfile:
-    requested = (requested_name or "").strip()
-    compatible = [profile for profile in profiles if profile.game_type == game_type]
-    if not compatible:
-        raise ValueError(f"Missing [engine.{game_type.value}.<name>] cmd in config.ini")
-    if requested:
-        for profile in compatible:
-            if profile.name == requested:
-                return profile
-        raise ValueError(
-            f"Unknown {game_type.value} CLI engine profile in config.ini: {requested}"
-        )
-    return next((profile for profile in compatible if profile.is_default), compatible[0])
 
 
 def _emit_engine_config_error(exc: Exception, *, json_mode: bool) -> int:
@@ -196,40 +175,16 @@ def main() -> int:
     try:
         parser, config_local_path = _load_config_parser(base_dir)
         engine_profiles = _engine_profiles_from_parser(parser)
-        game_type = GameType.parse(args.game) if args.mode == "cli" else _load_game_type(parser)
-        if args.mode == "cli" and getattr(args, "cli_cmd", "") == "match":
-            selected_engine = None
-            selected_engine_a = _select_engine_profile(
-                engine_profiles,
-                game_type=game_type,
-                requested_name=getattr(args, "engine_a", ""),
-            )
-            selected_engine_b = _select_engine_profile(
-                engine_profiles,
-                game_type=game_type,
-                requested_name=getattr(args, "engine_b", ""),
-            )
-        else:
-            selected_engine = _select_engine_profile(
-                engine_profiles,
-                game_type=game_type,
-                requested_name=getattr(args, "engine", ""),
-            )
-            selected_engine_a = None
-            selected_engine_b = None
+        if args.mode == "gui":
+            game_type = _load_game_type(parser)
+            engine_idx = select_engine_index(engine_profiles, game_type)
     except (FileNotFoundError, ValueError, configparser.Error) as exc:
         return _emit_engine_config_error(exc, json_mode=(args.mode == "cli"))
 
     if args.mode == "cli":
-        logging.getLogger("gui.core").setLevel(logging.WARNING)
-        if args.cli_cmd == "match":
-            return run_cli(
-                args,
-                engine_a_cmd=list(selected_engine_a.cmd),
-                engine_b_cmd=list(selected_engine_b.cmd),
-                game_type=game_type,
-            )
-        return run_cli(args, engine_cmd=list(selected_engine.cmd), game_type=game_type)
+        return run_cli(args, engine_profiles)
+
+    from gui.app import run_gui, start_engine
 
     try:
         size, ui_prefs = _load_gui_runtime_config(parser)
@@ -241,13 +196,7 @@ def main() -> int:
     exit_code = 0
 
     try:
-        engine = KataHexEngine(
-            board_size=size,
-            cmd=list(selected_engine.cmd),
-            game_type=game_type,
-            engine_echo=args.engine_echo,
-            suppress_stderr=True,
-        )
+        engine = start_engine(engine_profiles[engine_idx], board_size=size, engine_echo=args.engine_echo)
     except (OSError, RuntimeError) as exc:
         print(f"Engine startup failed: {exc}")
         return 1
@@ -257,7 +206,7 @@ def main() -> int:
             board,
             engine,
             engine_profiles=engine_profiles,
-            current_engine_name=selected_engine.name,
+            current_engine_idx=engine_idx,
             engine_echo=args.engine_echo,
             ui_prefs=ui_prefs,
         )

@@ -20,11 +20,12 @@ warnings.filterwarnings(
 import pygame
 
 from board import Board, GameType
+from config import EngineProfile, UiPrefs, engine_indexes_for_game, select_engine_index
 from engine import AnalysisReport, KataHexEngine
 from gui.analysis import AnalysisSnapshot
 from gui.core import DEFAULT_ANALYZE_INTERVAL_CS, GuiCore
 from gui.render import GuiRenderer
-from gui.state import StoneDrag
+from gui.state import CandidateDrag, StoneDrag, UiState
 
 logger = logging.getLogger(__name__)
 GAME_TYPES = tuple(GameType)
@@ -34,67 +35,6 @@ KEY_REPEAT_INTERVAL = 0.033
 COMMAND_MODIFIERS = pygame.KMOD_META | pygame.KMOD_GUI | pygame.KMOD_CTRL
 SPEED_HALF_LIFE_SECONDS = 1.0
 SPEED_DISPLAY_INTERVAL_SECONDS = 0.5
-
-
-@dataclass(frozen=True, slots=True)
-class EngineProfile:
-    name: str
-    cmd: tuple[str, ...]
-    game_type: GameType = GameType.HEX
-    is_default: bool = False
-
-
-@dataclass(slots=True)
-class CandidateDrag:
-    board_rev: int
-    source: Tuple[int, int]
-    initial: set[Tuple[int, int]]
-    last: Optional[Tuple[int, int]] = None
-
-
-@dataclass(slots=True)
-class UiState:
-    prefs: UiPrefs
-    engine_profiles: tuple[EngineProfile, ...] = ()
-    current_engine_idx: int = 0
-    drag_candidates: Optional[CandidateDrag] = None
-    drag_move: Optional[StoneDrag] = None
-    show_help: bool = False
-    show_engine_debug: bool = False
-    speed_last_t: Optional[float] = None
-    speed_last_total: Optional[int] = None
-    speed_search_count: Optional[int] = None
-    speed_key: Optional[Tuple[bytes, int]] = None
-    speed_smoothed_vps: Optional[float] = None
-    speed_shown_at: Optional[float] = None
-    speed_vps: Optional[float] = None
-
-    def cancel_drags(self) -> None:
-        self.drag_move = None
-        self.drag_candidates = None
-
-    @property
-    def current_engine_name(self) -> Optional[str]:
-        if not (0 <= self.current_engine_idx < len(self.engine_profiles)):
-            return None
-        return self.engine_profiles[self.current_engine_idx].name
-
-    @property
-    def has_multiple_engines(self) -> bool:
-        if not (0 <= self.current_engine_idx < len(self.engine_profiles)):
-            return False
-        current_game = self.engine_profiles[self.current_engine_idx].game_type
-        return sum(1 for profile in self.engine_profiles if profile.game_type == current_game) > 1
-
-
-@dataclass(slots=True)
-class UiPrefs:
-    show_move_numbers: bool = False
-    show_elo: bool = False
-    board_orientation: str = "flat"
-
-    def toggle_board_orientation(self) -> None:
-        self.board_orientation = "diamond" if self.board_orientation == "flat" else "flat"
 
 
 def load_position_text(text: str, *, core: GuiCore, on_success: Callable[[], None]) -> bool:
@@ -117,24 +57,6 @@ def load_alternate_y_move_text(text: str, *, core: GuiCore, on_success: Callable
         return True
     logger.info("%s", alternate_y_error)
     return False
-
-
-def _engine_indexes_for_game(ui: UiState, game_type: GameType) -> list[int]:
-    return [
-        i
-        for i, profile in enumerate(ui.engine_profiles)
-        if profile.game_type == game_type
-    ]
-
-
-def _default_engine_index(ui: UiState, game_type: GameType) -> Optional[int]:
-    indexes = _engine_indexes_for_game(ui, game_type)
-    if not indexes:
-        return None
-    for i in indexes:
-        if ui.engine_profiles[i].is_default:
-            return i
-    return indexes[0]
 
 
 def _reset_engine_speed(ui: UiState) -> None:
@@ -173,7 +95,7 @@ def _update_engine_speed(core: GuiCore, ui: UiState, now: float, report: Analysi
         ui.speed_shown_at = now
 
 
-def _start_engine(profile: EngineProfile, *, board_size: int, engine_echo: bool) -> KataHexEngine:
+def start_engine(profile: EngineProfile, *, board_size: int, engine_echo: bool) -> KataHexEngine:
     return KataHexEngine(
         board_size=board_size,
         cmd=list(profile.cmd),
@@ -192,7 +114,7 @@ def _switch_engine_profile(
 ) -> bool:
     profile = ui.engine_profiles[profile_idx]
     try:
-        new_engine = _start_engine(
+        new_engine = start_engine(
             profile,
             board_size=core.board.n,
             engine_echo=engine_echo,
@@ -221,19 +143,14 @@ def cycle_engine_profile(
 ) -> bool:
     if direction not in (-1, 1):
         raise ValueError(f"Invalid engine cycle direction: {direction}")
-    indexes = _engine_indexes_for_game(ui, core.board.game_type)
+    indexes = engine_indexes_for_game(ui.engine_profiles, core.board.game_type)[::direction]
     if len(indexes) <= 1:
         return False
 
     if ui.current_engine_idx in indexes:
-        current_pos = indexes.index(ui.current_engine_idx)
-        candidates = [
-            indexes[(current_pos + direction * offset) % len(indexes)]
-            for offset in range(1, len(indexes))
-        ]
-    else:
-        candidates = indexes[::direction]
-    for next_idx in candidates:
+        i = indexes.index(ui.current_engine_idx)
+        indexes = indexes[i + 1 :] + indexes[:i]
+    for next_idx in indexes:
         if _switch_engine_profile(
             core,
             ui,
@@ -247,8 +164,9 @@ def cycle_engine_profile(
 def switch_game_type(core: GuiCore, ui: UiState, game_type: GameType, *, engine_echo: bool) -> bool:
     if game_type == core.board.game_type:
         return False
-    profile_idx = _default_engine_index(ui, game_type)
-    if profile_idx is None:
+    try:
+        profile_idx = select_engine_index(ui.engine_profiles, game_type)
+    except ValueError:
         logger.warning("No engine configured for %s", game_type.value)
         return False
     return _switch_engine_profile(core, ui, profile_idx=profile_idx, engine_echo=engine_echo)
@@ -258,7 +176,7 @@ def next_configured_game_type(core: GuiCore, ui: UiState) -> Optional[GameType]:
     current_idx = GAME_TYPES.index(core.board.game_type)
     for offset in range(1, len(GAME_TYPES)):
         game_type = GAME_TYPES[(current_idx + offset) % len(GAME_TYPES)]
-        if _default_engine_index(ui, game_type) is not None:
+        if engine_indexes_for_game(ui.engine_profiles, game_type):
             return game_type
     return None
 
@@ -594,7 +512,7 @@ def run_gui(
     engine: KataHexEngine,
     *,
     engine_profiles: tuple[EngineProfile, ...],
-    current_engine_name: str,
+    current_engine_idx: int,
     engine_echo: bool,
     analyze_interval_cs: int = DEFAULT_ANALYZE_INTERVAL_CS,
     ui_prefs: UiPrefs,
@@ -604,17 +522,12 @@ def run_gui(
 
     core = GuiCore(board, engine, analyze_interval_cs=analyze_interval_cs)
 
-    pygame.init()
-    pygame.freetype.init()
-    pygame.key.set_repeat()
-
     try:
+        pygame.init()
+        pygame.freetype.init()
+        pygame.key.set_repeat()
         renderer = GuiRenderer(core, flags=pygame.RESIZABLE, board_orientation=ui_prefs.board_orientation)
-        ui = UiState(ui_prefs, engine_profiles)
-        for i, profile in enumerate(engine_profiles):
-            if profile.game_type == board.game_type and profile.name == current_engine_name:
-                ui.current_engine_idx = i
-                break
+        ui = UiState(ui_prefs, engine_profiles, current_engine_idx)
         GuiController(core, renderer, ui, engine_echo).run()
     finally:
         pygame.quit()

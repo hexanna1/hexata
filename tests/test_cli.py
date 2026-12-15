@@ -6,6 +6,7 @@ from unittest.mock import Mock, call, patch
 
 import cli
 from board import GameType, Side
+from config import EngineProfile
 from engine import AnalysisMove, parse_analysis_move_token, to_analysis_token
 
 
@@ -79,14 +80,15 @@ class CliTests(unittest.TestCase):
         self.assertEqual(game0["match"]["plies"], [{"ply": 1, "side": "red", "played": "a1"}])
 
     def test_batch_matches_out_of_order_turns_across_swap_and_pass(self):
-        args = SimpleNamespace(cli_cmd="batch", position=["5,b1,:s:pc1"], visits=None)
+        args = SimpleNamespace(cli_cmd="batch", game="hex", engine=None, position=["5,b1,:s:pc1"], visits=None)
         replies = [
             {"id": "0", "turnNumber": turn, "rootInfo": {"winrate": turn / 10}, "policy": [0.0] * 26}
             for turn in (3, 1, 2)
         ]
         proc = SimpleNamespace(stdout="\n".join(map(json.dumps, replies)), returncode=0)
         with patch("cli.subprocess.run", return_value=proc) as run, patch("cli._emit") as emit:
-            self.assertEqual(cli.run_cli(args, engine_cmd=["katahex", "gtp"]), 0)
+            profiles = (EngineProfile("main", ("katahex", "gtp")),)
+            self.assertEqual(cli.run_cli(args, profiles), 0)
 
         request, = map(json.loads, run.call_args.kwargs["input"].splitlines())
         self.assertEqual(request["moves"], [["B", "(3,1)"], ["W", "pass"], ["B", "(3,5)"]])

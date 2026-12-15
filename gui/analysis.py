@@ -204,7 +204,7 @@ class GuiCoreAnalysisMixin:
         run = self.session.analysis.mode
         if isinstance(run, BatchRun):
             if self.board.rev != run.expected_rev:
-                self._rebuild_board_from_moves(self.current_path_moves())
+                self.board.replace_position(self._board_at(self.session.tree))
                 self.cancel_batch_analysis()
             elif self.session.analysis.candidate_selection.candidates:
                 self.cancel_batch_analysis()
@@ -272,8 +272,8 @@ class GuiCoreAnalysisMixin:
         self._clear_candidate_selection()
         with self.lifecycle.position_change(batch=True):
             # Midline starts at the current ply; a leaf starts at the root.
-            if self.current_ply() >= len(line) and self.current_ply():
-                self._install_position(self.session.tree, cursor=self.session.tree.root)
+            if line and self.current_ply() == len(line):
+                self._move_cursor(self.session.tree.root)
             self.session.analysis.mode = BatchRun(
                 kind=BatchKind.RAW_NN if fast else BatchKind.TIMED,
                 first_update_at=None,
@@ -329,12 +329,12 @@ class GuiCoreAnalysisMixin:
             self.finish_batch_analysis()
             return False
         mv = run.line[next_ply]
-        target = self.session.tree.find_child(self.session.tree.cursor, mv)
+        target = self.session.tree.cursor.find_child(mv)
         if target is None:
             self.cancel_batch_analysis()
             return False
         with self.lifecycle.position_change(batch=True):
-            self._install_position(self.session.tree, cursor=target)
+            self._move_cursor(target)
         return True
 
     # -------------------- candidate analysis --------------------

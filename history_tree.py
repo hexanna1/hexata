@@ -1,15 +1,13 @@
 from __future__ import annotations
 
-from array import array
 from dataclasses import dataclass, field
 from typing import Optional, Sequence
 
 from board import Move
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, eq=False)
 class HistoryNode:
-    id: int
     move: Optional[Move]
     parent: Optional["HistoryNode"] = None
     children: list["HistoryNode"] = field(default_factory=list)
@@ -18,87 +16,41 @@ class HistoryNode:
     def preferred_child(self) -> Optional["HistoryNode"]:
         return self.children[0] if self.children else None
 
+    def mainline_end(self) -> HistoryNode:
+        node = self
+        while node.children:
+            node = node.children[0]
+        return node
+
     def variation_children(self) -> list["HistoryNode"]:
         return self.children[1:]
 
-    def remove_child(self, child: "HistoryNode") -> bool:
-        try:
-            self.children.remove(child)
-        except ValueError:
-            return False
-        child.parent = None
-        return True
-
-
-@dataclass(slots=True)
-class TreeSnapshot:
-    moves: list[Move]
-    ids: list[int]
-    parents: array
-    cursor: int
-    next_id: int
-
-    def restore(self) -> MoveTree:
-        tree = MoveTree()
-        nodes = [tree.root]
-        for move, node_id, index in zip(self.moves, self.ids, self.parents):
-            parent = nodes[index]
-            child = HistoryNode(node_id, move, parent)
-            parent.children.append(child)
-            nodes.append(child)
-        tree.cursor = nodes[self.cursor]
-        tree._next_id = self.next_id
-        return tree
+    def find_child(self, move: Move) -> Optional[HistoryNode]:
+        for child in self.children:
+            if child.move == move:
+                return child
+        return None
 
 
 class MoveTree:
-    def __init__(self) -> None:
-        self.root = HistoryNode(id=0, move=None)
-        self.cursor = self.root
-        self._next_id = 1
+    def __init__(self, past_moves: Sequence[Move] = (), future_moves: Sequence[Move] = ()) -> None:
+        self.rev = 0
+        self.root = HistoryNode(move=None)
+        self.cursor = self.append_line(self.root, past_moves)
+        self.append_line(self.cursor, future_moves)
 
-    def clear(self) -> None:
-        self.root.children.clear()
-        self.cursor = self.root
-        self._next_id = 1
-
-    def snapshot(self) -> TreeSnapshot:
-        snapshot = TreeSnapshot([], [], array("I"), 0, self._next_id)
-        nodes = [self.root]
-        for index, parent in enumerate(nodes):
-            if parent is self.cursor:
-                snapshot.cursor = index
-            for child in parent.children:
-                nodes.append(child)
-                snapshot.moves.append(child.move)
-                snapshot.ids.append(child.id)
-                snapshot.parents.append(index)
-        return snapshot
-
-    def clone(self) -> MoveTree:
-        return self.snapshot().restore()
-
-    def signature(self) -> tuple:
-        tokens: list[tuple[Optional[Move], int]] = []
-        stack: list[HistoryNode] = [self.root]
-        while stack:
-            node = stack.pop()
-            tokens.append((node.move, len(node.children)))
-            for child in reversed(node.children):
-                stack.append(child)
-        return (self.cursor.id, tuple(tokens))
-
-    def current_path_nodes(self) -> list[HistoryNode]:
+    def path_to(self, node: HistoryNode) -> list[HistoryNode]:
         out: list[HistoryNode] = []
-        node = self.cursor
         while node.parent is not None:
             out.append(node)
             node = node.parent
+        if node is not self.root:
+            raise AssertionError("Cursor does not belong to target tree")
         out.reverse()
         return out
 
     def current_path_moves(self) -> list[Move]:
-        return [node.move for node in self.current_path_nodes()]
+        return [node.move for node in self.path_to(self.cursor)]
 
     def mainline_tail_moves(self) -> list[Move]:
         out: list[Move] = []
@@ -111,68 +63,104 @@ class MoveTree:
     def visible_line_moves(self) -> list[Move]:
         return self.current_path_moves() + self.mainline_tail_moves()
 
-    def current_ply(self) -> int:
-        return len(self.current_path_nodes())
-
     def next_mainline_move(self) -> Optional[Move]:
         child = self.cursor.preferred_child
         return None if child is None else child.move
 
-    def variation_children(self) -> list[HistoryNode]:
-        return self.cursor.variation_children()
-
     def variation_moves(self) -> list[Move]:
-        return [child.move for child in self.variation_children()]
-
-    def _frontier_at_ply(self, target_ply: int) -> list[HistoryNode]:
-        frontier: list[HistoryNode] = []
-        if target_ply <= 0:
-            return frontier
-
-        stack: list[tuple[HistoryNode, int]] = [
-            (child, 1) for child in reversed(self.root.children)
-        ]
-        while stack:
-            node, ply = stack.pop()
-            if ply == target_ply:
-                frontier.append(node)
-                continue
-            for child in reversed(node.children):
-                stack.append((child, ply + 1))
-        return frontier
-
-    def _same_ply_neighbor_cursor(self, direction: int) -> Optional[HistoryNode]:
-        frontier = self._frontier_at_ply(self.current_ply())
-        cursor_idx = next((idx for idx, node in enumerate(frontier) if node.id == self.cursor.id), None)
-        if cursor_idx is None:
-            return None
-        neighbor_idx = cursor_idx + direction
-        if 0 <= neighbor_idx < len(frontier):
-            return frontier[neighbor_idx]
-        return None
+        return [child.move for child in self.cursor.variation_children()]
 
     def sibling_cursor(self, direction: int) -> Optional[HistoryNode]:
         if direction not in (-1, 1):
             raise AssertionError(f"Invalid sibling direction: {direction}")
-        same_ply = self._same_ply_neighbor_cursor(direction)
-        if same_ply is not None or direction == 1:
-            return same_ply
+        # Prefer the same ply. Left can also return to a shorter preferred line.
+        fallback = None
+        for depth, node in enumerate(reversed(self.path_to(self.cursor))):
+            siblings = node.parent.children
+            if len(siblings) == 1:
+                continue
+            idx = siblings.index(node)
+            if direction == 1:
+                neighbors = reversed(siblings[idx + 1 :])
+            else:
+                neighbors = siblings[:idx]
+                if neighbors and fallback is None:
+                    fallback = neighbors[-1]
+            stack = [(neighbor, depth) for neighbor in neighbors]
+            while stack:
+                branch, remaining = stack.pop()
+                if remaining == 0:
+                    return branch
+                children = reversed(branch.children) if direction == 1 else branch.children
+                for child in children:
+                    stack.append((child, remaining - 1))
+        return fallback.mainline_end() if fallback is not None else None
 
-        path = self.current_path_nodes()
-        for depth in range(len(path) - 1, -1, -1):
-            parent = self.root if depth == 0 else path[depth - 1]
-            idx = parent.children.index(path[depth])
-            if idx > 0:
-                node = parent.children[idx - 1]
-                while node.preferred_child is not None:
-                    node = node.preferred_child
-                return node
-        return None
+    def append_child(self, parent: HistoryNode, move: Move) -> HistoryNode:
+        child = HistoryNode(move=move, parent=parent)
+        parent.children.append(child)
+        self.rev += 1
+        return child
+
+    def append_line(self, node: HistoryNode, moves: Sequence[Move]) -> HistoryNode:
+        for move in moves:
+            node = self.append_child(node, move)
+        return node
+
+
+class TreeEdit:
+    """Reversible changes to an existing tree, including its cursor."""
+
+    def __init__(self, tree: MoveTree) -> None:
+        self.tree = tree
+        self._cursor = tree.cursor
+        self._saved: dict[HistoryNode, tuple[Optional[Move], list[HistoryNode]]] = {}
+
+    def _save(self, node: HistoryNode) -> None:
+        if node not in self._saved:
+            self._saved[node] = node.move, node.children.copy()
+
+    def reverse(self) -> None:
+        tree = self.tree
+        tree.cursor, self._cursor = self._cursor, tree.cursor
+        if self._saved:
+            tree.rev += 1
+        for node, (move, children) in self._saved.items():
+            for child in node.children:
+                child.parent = None
+            self._saved[node] = node.move, node.children
+            node.move, node.children = move, children
+        # A merge can transfer a child between two saved parents.
+        for node in self._saved:
+            for child in node.children:
+                child.parent = node
+
+    def play_line(self, moves: Sequence[Move]) -> None:
+        tree = self.tree
+        for i, move in enumerate(moves):
+            child = tree.cursor.find_child(move)
+            if child is None:
+                self._save(tree.cursor)
+                tree.cursor = tree.append_line(tree.cursor, moves[i:])
+                return
+            tree.cursor = child
+
+    def replace_move(self, node: HistoryNode, move: Move) -> None:
+        self._save(node)
+        node.move = move
+        self.tree.rev += 1
+
+    def remove(self, node: HistoryNode) -> None:
+        parent = node.parent
+        self._save(parent)
+        parent.children.remove(node)
+        node.parent = None
+        self.tree.rev += 1
 
     def shift_current_branch(self, direction: int) -> bool:
         if direction not in (-1, 1):
             raise AssertionError(f"Invalid branch shift direction: {direction}")
-        node = self.cursor
+        node = self.tree.cursor
         while node.parent is not None:
             siblings = node.parent.children
             if len(siblings) > 1:
@@ -180,118 +168,35 @@ class MoveTree:
                 target_idx = idx + direction
                 if not 0 <= target_idx < len(siblings):
                     return False
+                self._save(node.parent)
                 siblings[idx], siblings[target_idx] = siblings[target_idx], siblings[idx]
+                self.tree.rev += 1
                 return True
             node = node.parent
         return False
-
-    def find_child(self, parent: HistoryNode, move: Move) -> Optional[HistoryNode]:
-        for child in parent.children:
-            if child.move == move:
-                return child
-        return None
-
-    def append_child(self, parent: HistoryNode, move: Move) -> HistoryNode:
-        child = HistoryNode(id=self._next_id, move=move, parent=parent)
-        self._next_id += 1
-        parent.children.append(child)
-        return child
-
-    def add_or_select_child(self, move: Move) -> tuple[HistoryNode, bool]:
-        child = self.find_child(self.cursor, move)
-        created = False
-        if child is None:
-            child = self.append_child(self.cursor, move)
-            created = True
-        self.cursor = child
-        return child, created
-
-    def follow_child(self, move: Move) -> bool:
-        child = self.find_child(self.cursor, move)
-        if child is None:
-            return False
-        self.cursor = child
-        return True
-
-    def step_back(self) -> bool:
-        if self.cursor.parent is None:
-            return False
-        self.cursor = self.cursor.parent
-        return True
-
-    def step_forward(self) -> bool:
-        child = self.cursor.preferred_child
-        if child is None:
-            return False
-        self.cursor = child
-        return True
-
-    def delete_selected_tail(self) -> bool:
-        child = self.cursor.preferred_child
-        if child is None:
-            return False
-        self.cursor.remove_child(child)
-        return True
-
-    def delete_cursor_node(self) -> bool:
-        node = self.cursor
-        parent = node.parent
-        if parent is None:
-            return False
-        parent.remove_child(node)
-        self.cursor = parent
-        return True
-
-    def _absorb_matching_subtree(self, preferred: HistoryNode, absorbed: HistoryNode) -> HistoryNode:
-        stack: list[tuple[HistoryNode, HistoryNode, object | None]] = [(preferred, absorbed, None)]
-        while stack:
-            current_preferred, current_absorbed, child_iter = stack.pop()
-            if self.cursor is current_absorbed:
-                self.cursor = current_preferred
-            if child_iter is None:
-                if current_preferred.move != current_absorbed.move:
-                    raise AssertionError("Cannot merge subtrees with different moves")
-                child_iter = iter(list(current_absorbed.children))
-            for child in child_iter:
-                if not current_absorbed.remove_child(child):
-                    raise AssertionError("Failed to detach absorbed child during merge")
-                match = self.find_child(current_preferred, child.move)
-                if match is None:
-                    child.parent = current_preferred
-                    current_preferred.children.append(child)
-                    continue
-                stack.append((current_preferred, current_absorbed, child_iter))
-                stack.append((match, child, None))
-                break
-            else:
-                parent = current_absorbed.parent
-                if parent is not None and not parent.remove_child(current_absorbed):
-                    raise AssertionError("Failed to remove absorbed node during merge")
-        return preferred
 
     def merge_equivalent_siblings(self, first: HistoryNode, second: HistoryNode) -> HistoryNode:
         if first is second:
             return first
         parent = first.parent
-        if parent is None or second.parent is not parent:
-            raise AssertionError("Can only merge siblings")
-        if first.move != second.move:
+        if parent is None or second.parent is not parent or first.move != second.move:
             raise AssertionError("Can only merge siblings with identical moves")
-        # Child order is the local preference rule, so the earlier sibling keeps
-        # precedence when two branches collapse onto the same move.
-        first_idx = parent.children.index(first)
-        second_idx = parent.children.index(second)
-        if first_idx <= second_idx:
-            return self._absorb_matching_subtree(first, second)
-        return self._absorb_matching_subtree(second, first)
+        if parent.children.index(second) < parent.children.index(first):
+            first, second = second, first
 
-    def rebuild_from_line(self, past_moves: Sequence[Move], future_moves: Sequence[Move]) -> None:
-        self.clear()
-        node = self.root
-        for mv in past_moves:
-            child = self.append_child(node, mv)
-            node = child
-        self.cursor = node
-        for mv in future_moves:
-            child = self.append_child(node, mv)
-            node = child
+        self.remove(second)
+        stack = [(first, second)]
+        while stack:
+            preferred, absorbed = stack.pop()
+            if self.tree.cursor is absorbed:
+                self.tree.cursor = preferred
+            for child in list(absorbed.children):
+                match = preferred.find_child(child.move)
+                if match is None:
+                    self.remove(child)
+                    self._save(preferred)
+                    child.parent = preferred
+                    preferred.children.append(child)
+                else:
+                    stack.append((match, child))
+        return first

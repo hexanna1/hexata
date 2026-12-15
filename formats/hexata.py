@@ -7,16 +7,9 @@ from formats.hexworld import IGNORED_HEXWORLD_TOKENS, move_to_token, parse_hexwo
 from history_tree import HistoryNode, MoveTree
 
 
-def _mainline_tail_node(tree: MoveTree) -> HistoryNode:
-    node = tree.root
-    while node.preferred_child is not None:
-        node = node.preferred_child
-    return node
-
-
 def build_hexata_format(size: int, tree: MoveTree) -> str:
     parts = [f"{size},"]
-    cursor = None if tree.cursor is _mainline_tail_node(tree) else tree.cursor
+    cursor = None if tree.cursor is tree.root.mainline_end() else tree.cursor
     if cursor is tree.root:
         parts.append(",")
     stack: list[HistoryNode | str] = []
@@ -67,7 +60,7 @@ class _Parser:
             self._parse_moves()
         if self.pos != len(self.text):
             raise ValueError(f"Unexpected trailing text at position {self.pos + 1}")
-        self.tree.cursor = self.cursor_node or _mainline_tail_node(self.tree)
+        self.tree.cursor = self.cursor_node or self.tree.root.mainline_end()
         return self.size, self.tree
 
     def _peek(self) -> str | None:
@@ -134,7 +127,7 @@ class _Parser:
             if self._peek() == ",":
                 raise ValueError(f"Invalid cursor marker at position {self.pos + 1}")
             mv = self._parse_move_token(board)
-            if self.tree.find_child(node, mv) is not None:
+            if node.find_child(mv) is not None:
                 raise ValueError(f"Duplicate sibling move in tree text: {move_to_token(mv)}")
             if not board.apply_move(mv):
                 raise ValueError(f"Illegal move in tree text: {move_to_token(mv)}")

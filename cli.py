@@ -21,6 +21,7 @@ from board import (
     Side,
     coord_to_human,
 )
+from config import EngineProfile, select_engine_index
 from engine import (
     AnalysisMove,
     KataHexEngine,
@@ -1046,18 +1047,23 @@ def add_cli_arguments(ap: argparse.ArgumentParser) -> None:
     )
 
 
-def run_cli(
-    args: argparse.Namespace,
-    *,
-    engine_cmd: list[str] | None = None,
-    engine_a_cmd: list[str] | None = None,
-    engine_b_cmd: list[str] | None = None,
-    game_type: GameType | str = GameType.HEX,
-) -> int:
-    game_type = GameType.parse(game_type)
+def run_cli(args: argparse.Namespace, profiles: tuple[EngineProfile, ...]) -> int:
+    game_type = GameType.parse(args.game)
+
+    def command(name: str | None) -> list[str]:
+        index = select_engine_index(profiles, game_type, name)
+        return list(profiles[index].cmd)
+
+    try:
+        if args.cli_cmd == "match":
+            engine_a_cmd = command(args.engine_a)
+            engine_b_cmd = command(args.engine_b)
+        else:
+            engine_cmd = command(args.engine)
+    except ValueError as exc:
+        return _fail(f"Engine config error: {exc}")
+
     if args.cli_cmd == "match":
-        if engine_a_cmd is None or engine_b_cmd is None:
-            return _fail("Internal error: missing match engine commands")
         ok, payload = _run_cli_match(
             args,
             engine_a_cmd=engine_a_cmd,
@@ -1069,11 +1075,6 @@ def run_cli(
         if payload.get("already_emitted"):
             return 1
         return _fail(payload["error"])
-
-    if engine_cmd is None:
-        return _fail("Internal error: missing CLI engine command")
-    if args.cli_cmd not in ("analyze", "batch"):
-        return _fail(f"Unknown cli command: {args.cli_cmd}")
 
     try:
         return _run_analysis_positions(args, engine_cmd=engine_cmd, game_type=game_type)

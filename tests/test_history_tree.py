@@ -2,7 +2,7 @@ import unittest
 import sys
 
 from board import Move, Side
-from history_tree import MoveTree
+from history_tree import MoveTree, TreeEdit
 
 
 class MoveTreeTests(unittest.TestCase):
@@ -21,18 +21,6 @@ class MoveTreeTests(unittest.TestCase):
         recursion_limit = depth - 5
         sys.setrecursionlimit(recursion_limit)
         try:
-            moves = self._pass_line(depth)
-
-            tree = MoveTree()
-            tree.rebuild_from_line(moves, [])
-
-            sig = tree.signature()
-            clone = tree.clone()
-
-            self.assertEqual(sig, clone.signature())
-            self.assertEqual(clone.cursor.id, tree.cursor.id)
-            self.assertEqual(clone._next_id, tree._next_id)
-            self.assertIsNone(tree.sibling_cursor(1))
             merge_tree = MoveTree()
             root = merge_tree.root
             first = merge_tree.append_child(root, Move.place(side=Side.RED, col=1, row=1))
@@ -42,10 +30,20 @@ class MoveTreeTests(unittest.TestCase):
                 node_a = merge_tree.append_child(node_a, mv)
                 node_b = merge_tree.append_child(node_b, mv)
 
-            merged = merge_tree.merge_equivalent_siblings(first, second)
+            merge_tree.cursor = node_b
+            before = merge_tree.path_to(node_b)
+            edit = TreeEdit(merge_tree)
+            merged = edit.merge_equivalent_siblings(first, second)
 
             self.assertIs(merged, root.children[0])
             self.assertEqual(len(root.children), 1)
+            self.assertIs(merge_tree.cursor, node_a)
+            edit.reverse()
+            self.assertEqual(root.children, [first, second])
+            self.assertEqual(merge_tree.path_to(merge_tree.cursor), before)
+            edit.reverse()
+            self.assertIs(merge_tree.cursor, node_a)
+            self.assertIsNone(merge_tree.sibling_cursor(1))
         finally:
             sys.setrecursionlimit(old_limit)
 

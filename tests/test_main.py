@@ -2,6 +2,7 @@ import configparser
 import unittest
 
 import main
+from config import select_engine_index
 
 
 class MainTests(unittest.TestCase):
@@ -22,10 +23,10 @@ cmd = alpha
         )
 
         profiles = main._engine_profiles_from_parser(parser)
-        selected = main._select_engine_profile(profiles, game_type=main.GameType.HEX)
+        selected = select_engine_index(profiles, main.GameType.HEX)
 
         self.assertEqual([p.name for p in profiles], ["beta", "alpha"])
-        self.assertEqual(selected.name, "beta")
+        self.assertEqual(profiles[selected].name, "beta")
 
     def test_select_engine_profile_uses_game_default(self):
         parser = self._parser(
@@ -42,9 +43,9 @@ cmd = alpha
         )
 
         profiles = main._engine_profiles_from_parser(parser)
-        selected = main._select_engine_profile(profiles, game_type=main.GameType.HEX)
+        selected = select_engine_index(profiles, main.GameType.HEX)
 
-        self.assertEqual(selected.name, "alpha")
+        self.assertEqual(profiles[selected].name, "alpha")
 
     def test_select_engine_profile_uses_requested_name(self):
         parser = self._parser(
@@ -61,13 +62,10 @@ cmd = alpha
         )
 
         profiles = main._engine_profiles_from_parser(parser)
-        selected = main._select_engine_profile(
-            profiles,
-            game_type=main.GameType.HEX,
-            requested_name="beta",
-        )
+        selected = select_engine_index(profiles, main.GameType.HEX, "beta")
 
-        self.assertEqual(selected.name, "beta")
+        self.assertEqual(profiles[selected].name, "beta")
+
 
 if __name__ == "__main__":
     unittest.main()
