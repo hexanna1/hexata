@@ -6,9 +6,16 @@ from typing import Optional, Tuple
 
 from board import Move
 from engine import AnalysisMove
-from history_tree import MoveTree
+from history_tree import MoveTree, TreeSnapshot
 
-EditSnapshot = tuple[MoveTree, tuple[Tuple[int, int], ...]]
+EditSnapshot = tuple[TreeSnapshot, tuple[Tuple[int, int], ...]]
+
+
+@dataclass(frozen=True, slots=True)
+class StoneDrag:
+    board_rev: int
+    index: int
+    source: Tuple[int, int]
 
 
 @dataclass(slots=True)

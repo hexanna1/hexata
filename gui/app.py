@@ -24,6 +24,7 @@ from engine import KataHexEngine
 from gui.analysis import AnalysisSnapshot
 from gui.core import DEFAULT_ANALYZE_INTERVAL_CS, GuiCore
 from gui.render import GuiRenderer
+from gui.state import StoneDrag
 
 logger = logging.getLogger(__name__)
 GAME_TYPES = tuple(GameType)
@@ -48,13 +49,10 @@ class UiState:
     prefs: UiPrefs
     engine_profiles: tuple[EngineProfile, ...] = ()
     current_engine_idx: int = 0
-    drag_select: bool = False
-    drag_added: bool = False
+    drag_select_rev: Optional[int] = None
     drag_last_cell: Optional[Tuple[int, int]] = None
     drag_start_candidates: Optional[set[Tuple[int, int]]] = None
-    drag_move: bool = False
-    drag_move_from: Optional[Tuple[int, int]] = None
-    drag_move_idx: Optional[int] = None
+    drag_move: Optional[StoneDrag] = None
     show_help: bool = False
     show_engine_debug: bool = False
     speed_last_t: Optional[float] = None
@@ -64,7 +62,12 @@ class UiState:
     speed_smoothed_vps: Optional[float] = None
     speed_shown_at: Optional[float] = None
     speed_vps: Optional[float] = None
-    swap_click_candidate: bool = False
+
+    def cancel_drags(self) -> None:
+        self.drag_move = None
+        self.drag_select_rev = None
+        self.drag_last_cell = None
+        self.drag_start_candidates = None
 
     @property
     def current_engine_name(self) -> Optional[str]:
@@ -368,8 +371,8 @@ def run_gui(
         return path
 
     def relayout_after_load() -> None:
-        win_w, win_h = pygame.display.get_window_size()
-        renderer.apply_window_size(win_w, win_h)
+        ui.cancel_drags()
+        renderer.apply_window_size(*pygame.display.get_window_size())
 
     def load_from_clipboard() -> None:
         text = get_clipboard_text()
@@ -451,6 +454,7 @@ def run_gui(
         elif ev.key == pygame.K_e:
             ui.prefs.show_elo = not ui.prefs.show_elo
         elif ev.key == pygame.K_o and has_shift and not has_ctrl:
+            ui.cancel_drags()
             ui.prefs.toggle_board_orientation()
             renderer.set_board_orientation(ui.prefs.board_orientation)
         elif ev.key == pygame.K_g and has_shift and not has_ctrl:
@@ -538,7 +542,6 @@ def run_gui(
                 core.go_to_ply(graph_ply)
                 return
             cell = renderer.pixel_to_cell(mx, my)
-            ui.swap_click_candidate = False
             if cell is None:
                 return
             col, row = cell
@@ -548,74 +551,52 @@ def run_gui(
             idx = core.find_applied_move_index(col, row)
             if idx is None:
                 return
-            if core.can_swap_move():
-                history = core.applied_history()
-                first_coords = core.move_coords(history[0]) if history else None
-                ui.swap_click_candidate = first_coords == (col, row)
-            ui.drag_move = True
-            ui.drag_move_from = cell
-            ui.drag_move_idx = idx
+            ui.drag_move = StoneDrag(core.board.rev, idx, cell)
         elif ev.button == 3:
             mx, my = renderer.window_to_surface_pos(ev.pos)
             if renderer.pixel_to_cell(mx, my) is None:
                 return
-            ui.drag_select = True
-            ui.drag_added = False
+            ui.drag_select_rev = core.board.rev
             ui.drag_last_cell = None
             ui.drag_start_candidates = set(core.session.analysis.candidate_selection.candidates)
 
     def handle_mouse_up(ev: pygame.event.Event, ui: UiState) -> None:
         if ev.button == 1:
-            if ui.drag_move:
+            drag = ui.drag_move
+            ui.drag_move = None
+            if drag is not None and drag.board_rev == core.board.rev:
                 mx, my = renderer.window_to_surface_pos(ev.pos)
                 cell = renderer.pixel_to_cell(mx, my)
-                if (
-                    cell is not None
-                    and ui.drag_move_from is not None
-                    and cell != ui.drag_move_from
-                    and ui.drag_move_idx is not None
-                ):
-                    col, row = cell
-                    core.try_drag_move(ui.drag_move_idx, ui.drag_move_from, col, row)
-                elif (
-                    cell is not None
-                    and ui.drag_move_from is not None
-                    and cell == ui.drag_move_from
-                    and ui.swap_click_candidate
-                ):
+                if cell == drag.source:
                     core.try_swap_move()
-            ui.drag_move = False
-            ui.drag_move_from = None
-            ui.drag_move_idx = None
-            ui.swap_click_candidate = False
+                elif cell is not None:
+                    core.try_drag_move(drag.index, drag.source, *cell)
         elif ev.button == 3:
-            if ui.drag_select:
+            if ui.drag_select_rev == core.board.rev:
                 mx, my = renderer.window_to_surface_pos(ev.pos)
                 cell = renderer.pixel_to_cell(mx, my)
-                if cell is not None and not ui.drag_added:
+                if cell is not None and ui.drag_last_cell is None:
                     col, row = cell
                     start = ui.drag_start_candidates or set()
                     if (col, row) in start:
                         core.remove_candidate(col, row)
                     else:
                         core.add_candidate(col, row)
-            ui.drag_select = False
-            ui.drag_added = False
+            ui.drag_select_rev = None
             ui.drag_last_cell = None
             ui.drag_start_candidates = None
 
     def candidate_drag_cell(ev: pygame.event.Event, ui: UiState) -> Optional[Tuple[int, int]]:
-        if not ui.drag_select or not ev.buttons[2]:
+        if ui.drag_select_rev != core.board.rev or not ev.buttons[2]:
             return None
         mx, my = renderer.window_to_surface_pos(ev.pos)
         hover_cell = renderer.pixel_to_cell(mx, my)
         if hover_cell is None or hover_cell == ui.drag_last_cell:
             return None
-        ui.drag_added = True
         ui.drag_last_cell = hover_cell
         return hover_cell
 
-    def handle_events(ui: UiState) -> None:
+    def handle_events(ui: UiState) -> bool:
         nonlocal running, held_key, repeat_at
         drag_cells: set[Tuple[int, int]] = set()
 
@@ -626,14 +607,16 @@ def run_gui(
                 drag_cells.clear()
 
         events = pygame.event.get()
+        redraw = False
         polled_at = time.monotonic()
         for ev in events:
             if ev.type == pygame.MOUSEMOTION:
                 cell = candidate_drag_cell(ev, ui)
                 if cell is not None:
                     drag_cells.add(cell)
+                    redraw = True
                 continue
-            # Process candidate changes before an event can read or modify the position.
+            redraw = True
             apply_drag()
             if ev.type == pygame.QUIT:
                 running = False
@@ -645,6 +628,7 @@ def run_gui(
                     held_key = None
             elif ev.type == pygame.WINDOWFOCUSLOST:
                 held_key = None
+                ui.cancel_drags()
             elif ev.type == pygame.MOUSEBUTTONDOWN:
                 handle_mouse_down(ev, ui)
             elif ev.type == pygame.MOUSEBUTTONUP:
@@ -654,14 +638,19 @@ def run_gui(
                     core.step_back_n(ev.y)
                 elif ev.y < 0:
                     core.step_forward_n(-ev.y)
-            elif ev.type == pygame.VIDEORESIZE:
-                renderer.apply_window_size(ev.w, ev.h)
+            elif ev.type in (pygame.VIDEORESIZE, pygame.WINDOWRESIZED, pygame.WINDOWSIZECHANGED):
+                size = pygame.display.get_window_size()
+                if size != renderer.layout.window_size:
+                    ui.cancel_drags()
+                    renderer.apply_window_size(*size)
         apply_drag()
         if running and held_key is not None and polled_at >= repeat_at:
             repeat_at += KEY_REPEAT_INTERVAL
             if repeat_at <= polled_at:
                 repeat_at = polled_at + KEY_REPEAT_INTERVAL
             handle_keydown(held_key, ui)
+            redraw = True
+        return redraw
 
     def update_frame_state(now: float, ui: UiState) -> Tuple[bool, bool, AnalysisSnapshot]:
         pressed = pygame.key.get_pressed()
@@ -687,10 +676,11 @@ def run_gui(
         engine_profiles=engine_profiles,
         current_engine_idx=current_engine_idx,
     )
+    previous_frame = None
     try:
         while running:
             frame_started_at = time.monotonic()
-            handle_events(ui)
+            redraw = handle_events(ui)
             if not running:
                 break
             core.tick(time.monotonic())
@@ -699,8 +689,14 @@ def run_gui(
             now = time.monotonic()
             show_prior, show_coords, analysis = update_frame_state(now, ui)
             hover_cell = current_hover_cell()
-            renderer.draw_frame(ui, hover_cell, show_prior, show_coords, analysis)
-            pygame.display.flip()
+            graph_rows = core.session.analysis.cache.get(core.cache_key())
+            frame = (hover_cell, show_prior, show_coords, analysis, graph_rows, ui.speed_vps)
+            if ui.show_engine_debug or core.is_batch_analysis_active():
+                frame = None
+            if redraw or frame is None or frame != previous_frame:
+                renderer.draw_frame(ui, hover_cell, show_prior, show_coords, analysis)
+                pygame.display.flip()
+            previous_frame = frame
             clock.tick(FRAME_RATE)
     finally:
         pygame.quit()

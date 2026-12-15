@@ -40,21 +40,18 @@ class GuiCoreAnalysisMixin:
         return isinstance(self.session.analysis.mode, BatchRun)
 
     def current_side(self) -> Side:
-        moves = self.current_path_moves()
-        if not moves:
-            return Side.RED
-        last = moves[-1]
-        return self.flip_side(last.side)
+        last = self.session.tree.cursor.move
+        return Side.RED if last is None else self.flip_side(last.side)
 
     def flip_side(self, side: Side) -> Side:
         return Side.BLUE if side == Side.RED else Side.RED
 
     def swap_active(self) -> bool:
-        moves = self.current_path_moves()
+        moves = self.applied_history()
         return len(moves) >= 2 and moves[1].kind == MoveKind.SWAP
 
     def swap_transpose_active(self) -> bool:
-        return engine_swap_transform_active(self.board.game_type, self.current_path_moves())
+        return engine_swap_transform_active(self.board.game_type, self.applied_history())
 
     def map_side_to_engine(self, side: Side) -> Side:
         return map_engine_side(side, self.swap_transpose_active())
@@ -120,15 +117,12 @@ class GuiCoreAnalysisMixin:
     def _cache_move_bytes(self, mv: Move) -> bytes:
         return struct.pack("<BBHH", *self._cache_move_token(mv))
 
-    def _hash_applied_history(self, moves: Sequence[Move]) -> bytes:
+    def cache_key_for_applied_moves(self, moves: Sequence[Move]) -> bytes:
         side = Side.RED if not moves else self.flip_side(moves[-1].side)
         h = self._cache_key_state(side)
         for mv in moves:
             h.update(self._cache_move_bytes(mv))
         return h.digest()
-
-    def cache_key_for_applied_moves(self, moves: Sequence[Move]) -> bytes:
-        return self._hash_applied_history(moves)
 
     def _cache_key_states(self):
         return tuple(self._cache_key_state(side) for side in Side)
@@ -140,7 +134,10 @@ class GuiCoreAnalysisMixin:
         return states[int(self.flip_side(mv.side))].digest()
 
     def cache_key(self) -> bytes:
-        return self._hash_applied_history(self.applied_history())
+        if self._key_rev != self.board.rev:
+            self._position_key = self.cache_key_for_applied_moves(self.applied_history())
+            self._key_rev = self.board.rev
+        return self._position_key
 
     def cache_reset_sig(self) -> None:
         self.session.analysis.last_cache_sig = None

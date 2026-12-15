@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Callable, Iterable, List, Optional, Protocol, Tuple
 
 import pygame
@@ -17,8 +18,8 @@ from board import (
     coord_to_human,
 )
 from gui.analysis import AnalysisSnapshot
-from gui.core import GuiCore
-from gui.state import SessionState
+from gui.core import GuiCore, MovelistView
+from gui.state import SessionState, StoneDrag
 from history_tree import HistoryNode
 
 RED = (220, 60, 60)
@@ -88,9 +89,7 @@ class UiPrefsLike(Protocol):
 
 
 class UiStateLike(Protocol):
-    drag_move: bool
-    drag_move_from: Optional[Tuple[int, int]]
-    drag_move_idx: Optional[int]
+    drag_move: Optional[StoneDrag]
     show_help: bool
     prefs: UiPrefsLike
     show_engine_debug: bool
@@ -101,7 +100,7 @@ class UiStateLike(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class BorderSpec:
-    side: Side
+    color: Tuple[int, int, int]
     corner_pairs: Tuple[Tuple[int, int], ...]
     edge_cell: Callable[[int, int], Tuple[int, int]]
 
@@ -111,7 +110,6 @@ class BoardProjection:
     corner_units: Tuple[Tuple[float, float], ...]
     col_unit: Tuple[float, float]
     row_unit: Tuple[float, float]
-    border_specs: Tuple[BorderSpec, ...]
 
     def center(
         self, origin_x: float, origin_y: float, r: int, ax: int, ay: int
@@ -120,13 +118,6 @@ class BoardProjection:
             origin_x + r * (self.col_unit[0] * ax + self.row_unit[0] * ay),
             origin_y + r * (self.col_unit[1] * ax + self.row_unit[1] * ay),
         )
-
-    def corner(
-        self, origin_x: float, origin_y: float, r: int, ax: int, ay: int, i: int
-    ) -> Tuple[int, int]:
-        cx, cy = self.center(origin_x, origin_y, r, ax, ay)
-        dx, dy = self.corner_units[i % 6]
-        return round(cx + r * dx), round(cy + r * dy)
 
     def poly(
         self, origin_x: float, origin_y: float, r: int, ax: int, ay: int
@@ -146,9 +137,6 @@ class BoardProjection:
                 ys.append(cy + r * dy)
         return min(xs), min(ys), max(xs), max(ys)
 
-    def border_sides(self) -> Tuple[BorderSpec, ...]:
-        return self.border_specs
-
     def col_label_anchor(self, col: int) -> Tuple[int, int]:
         return col - 1, -1
 
@@ -167,31 +155,29 @@ def _corner_units(rotation: int) -> Tuple[Tuple[float, float], ...]:
     return tuple((math.cos(a), math.sin(a)) for a in angles)
 
 
-FLAT_BORDER_SPECS = (
-    BorderSpec(Side.RED, ((2, 3), (3, 4)), lambda i, n: (i, 0)),
-    BorderSpec(Side.RED, ((5, 0), (0, 1)), lambda i, n: (i, n - 1)),
-    BorderSpec(Side.BLUE, ((4, 5), (5, 0)), lambda i, n: (0, i)),
-    BorderSpec(Side.BLUE, ((1, 2), (2, 3)), lambda i, n: (n - 1, i)),
+HEX_BORDER_SPECS = (
+    BorderSpec(RED, ((2, 3), (3, 4)), lambda i, n: (i, 0)),
+    BorderSpec(RED, ((5, 0), (0, 1)), lambda i, n: (i, n - 1)),
+    BorderSpec(BLUE, ((4, 5), (5, 0)), lambda i, n: (0, i)),
+    BorderSpec(BLUE, ((1, 2), (2, 3)), lambda i, n: (n - 1, i)),
 )
 
 Y_BORDER_SPECS = (
-    (((2, 3), (3, 4)), lambda i, n: (i, 0)),
-    (((4, 5), (5, 0)), lambda i, n: (0, i)),
-    (((1, 2), (0, 1)), lambda i, n: (n - 1 - i, i)),
+    BorderSpec(Y_SIDE, ((2, 3), (3, 4)), lambda i, n: (i, 0)),
+    BorderSpec(Y_SIDE, ((4, 5), (5, 0)), lambda i, n: (0, i)),
+    BorderSpec(Y_SIDE, ((1, 2), (0, 1)), lambda i, n: (n - 1 - i, i)),
 )
 
 FLAT_PROJECTION = BoardProjection(
     corner_units=_corner_units(0),
     col_unit=(SQ3, 0.0),
     row_unit=(SQ3 / 2, 1.5),
-    border_specs=FLAT_BORDER_SPECS,
 )
 
 DIAMOND_PROJECTION = BoardProjection(
     corner_units=_corner_units(-30),
     col_unit=_rotate_screen_vec((SQ3, 0.0), 30),
     row_unit=_rotate_screen_vec((SQ3 / 2, 1.5), 30),
-    border_specs=FLAT_BORDER_SPECS,
 )
 
 
@@ -207,6 +193,10 @@ class LayoutState:
     board_px_w: int
     board_px_h: int
 
+    @property
+    def window_size(self) -> Tuple[int, int]:
+        return self.board_px_w + PANEL_W, self.board_px_h
+
 
 @dataclass(slots=True)
 class MovelistItem:
@@ -217,68 +207,44 @@ class MovelistItem:
     hit_rect: Optional[pygame.Rect] = None
 
 
-@dataclass(slots=True)
 class BaselineText:
-    font: pygame.freetype.Font
-    baseline_offset: float
-    line_ref_y: float
-
-    @classmethod
-    def for_font(cls, font: pygame.freetype.Font) -> "BaselineText":
-        _surf, rect = font.render("0", fgcolor=TEXT_ON_LIGHT)
-        return cls(
-            font=font,
-            baseline_offset=rect.y - rect.height / 2,
-            line_ref_y=rect.y,
-        )
+    def __init__(self, font: pygame.freetype.Font, capacity: int = 256) -> None:
+        self.render = lru_cache(capacity)(font.render)
+        self.get_rect = lru_cache(capacity)(font.get_rect)
+        self.height = font.get_sized_height()
+        _, rect = self.render("0", fgcolor=TEXT_ON_LIGHT)
+        self.baseline_offset = rect.y - rect.height / 2
+        self.line_ref_y = rect.y
 
     def blit_center(self, text: str, color, cx: float, cy: float) -> None:
         screen = pygame.display.get_surface()
-        surf, rect = self.font.render(text, fgcolor=color)
+        surf, rect = self.render(text, fgcolor=color)
         x = cx - surf.get_width() / 2
         y = cy + self.baseline_offset - rect.y
         screen.blit(surf, (x, y))
 
     def blit_line(self, text: str, color, x: float, y: float) -> float:
         screen = pygame.display.get_surface()
-        surf, rect = self.font.render(text, fgcolor=color)
+        surf, rect = self.render(text, fgcolor=color)
         screen.blit(surf, (x, y + self.line_ref_y - rect.y))
         return surf.get_width()
 
 
-@dataclass(slots=True)
-class FontState:
-    board_small: pygame.freetype.Font
-    hud_font: pygame.freetype.Font
-    hud_small: pygame.freetype.Font
-    movelist_font: pygame.freetype.Font
-    io_font: pygame.freetype.Font
-
-
-@dataclass(slots=True)
 class TextRenderer:
-    board: BaselineText
-    movelist: BaselineText
-    hud: BaselineText
-    hud_small: BaselineText
-    io: BaselineText
-    line_hud_small: int
-    line_io: int
+    def __init__(self) -> None:
+        monospace = ["Menlo", "Consolas", "monospace"]
+        self.movelist = BaselineText(pygame.freetype.SysFont(monospace, 14))
+        self.hud = BaselineText(pygame.freetype.Font(None, 20))
+        self.hud_small = BaselineText(pygame.freetype.Font(None, 14))
+        self.io = BaselineText(pygame.freetype.SysFont(monospace, 12), capacity=0)
+        self._board_font_size = None
 
-    @classmethod
-    def from_fonts(cls, fonts: FontState) -> "TextRenderer":
-        return cls(
-            board=BaselineText.for_font(fonts.board_small),
-            movelist=BaselineText.for_font(fonts.movelist_font),
-            hud=BaselineText.for_font(fonts.hud_font),
-            hud_small=BaselineText.for_font(fonts.hud_small),
-            io=BaselineText.for_font(fonts.io_font),
-            line_hud_small=fonts.hud_small.get_sized_height(),
-            line_io=fonts.io_font.get_sized_height(),
-        )
-
-    def update_board_small(self, board_small: pygame.freetype.Font) -> None:
-        self.board = BaselineText.for_font(board_small)
+    def set_board_radius(self, r: int) -> None:
+        t = clamp01((BASE_R - r) / (BASE_R - 8))
+        size = max(4, min(16, int(r * (0.65 + 0.10 * t))))
+        if size != self._board_font_size:
+            self.board = BaselineText(pygame.freetype.Font(None, size), capacity=2048)
+            self._board_font_size = size
 
 
 def fmt_visits(v: Optional[int]) -> str:
@@ -337,6 +303,12 @@ def lerp_rgb(a: Tuple[int, int, int], b: Tuple[int, int, int], t: float) -> Tupl
     )
 
 
+MOVE_NUMBER_COLORS = {
+    Side.RED: lerp_rgb(RED, TEXT_ON_DARK, 0.45),
+    Side.BLUE: lerp_rgb(BLUE, TEXT_ON_DARK, 0.45),
+}
+
+
 class GuiRenderer:
     def __init__(
         self, core: GuiCore, *, flags: int, board_orientation: str = "flat"
@@ -352,17 +324,11 @@ class GuiRenderer:
             board_px_w=DEFAULT_WIN_W - PANEL_W,
             board_px_h=DEFAULT_WIN_H,
         )
-        self.fonts = FontState(
-            board_small=self.make_board_small(self.layout.r),
-            hud_font=pygame.freetype.Font(None, 20),
-            hud_small=pygame.freetype.Font(None, 14),
-            movelist_font=pygame.freetype.SysFont(["Menlo", "Consolas", "monospace"], 14),
-            io_font=pygame.freetype.SysFont(["Menlo", "Consolas", "monospace"], 12),
-        )
-        self.text = TextRenderer.from_fonts(self.fonts)
-        self._eval_graph_sig: Optional[tuple[int, int, tuple[Move, ...]]] = None
+        self.text = TextRenderer()
+        self._eval_graph_sig: Optional[tuple] = None
         self._eval_graph_data: Optional[tuple[tuple[Move, ...], tuple[bytes, ...]]] = None
-        self._movelist_sig: Optional[tuple] = None
+        self._movelist_tree = None
+        self._movelist_cursor = None
         self._movelist_view = None
         self._frozen_pv_sig: Optional[Tuple[Optional[Tuple[int, int]], int, int]] = None
         self._frozen_pv: Optional[Tuple[Tuple[int, int], ...]] = None
@@ -383,24 +349,16 @@ class GuiRenderer:
         self.projection = projection
         self.apply_window_size(*pygame.display.get_window_size())
 
-    def make_board_small(self, r: int) -> pygame.freetype.Font:
-        t = clamp01((BASE_R - r) / (BASE_R - 8))
-        fill = 0.65 + 0.10 * t
-        small_sz = max(4, min(16, int(r * fill)))
-        return pygame.freetype.Font(None, small_sz)
-
     def min_window_size(self) -> Tuple[int, int]:
         layout_w, layout_h = self._current_layout_size(MIN_R)
         win_w = int(layout_w + PANEL_W + 2 * BOARD_PAD)
         win_h = int(layout_h + HUD_H + 2 * BOARD_PAD)
         return win_w, win_h
 
-    def _current_axis_cells(self):
-        for col, row in self.board.legal_cells():
-            yield col - 1, row - 1
-
     def _current_board_bounds(self, r: int) -> Tuple[float, float, float, float]:
-        return self.projection.cell_bounds(self._current_axis_cells(), r)
+        ends = (1, self.board.n)
+        corners = ((x - 1, y - 1) for y in ends for x in ends if self.board.in_bounds(x, y))
+        return self.projection.cell_bounds(corners, r)
 
     def _current_layout_size(self, r: int) -> Tuple[float, float]:
         left, top, right, bottom = self._current_board_bounds(r)
@@ -438,8 +396,29 @@ class GuiRenderer:
             board_left, board_top, self.layout.r
         )
 
-        self.fonts.board_small = self.make_board_small(self.layout.r)
-        self.text.update_board_small(self.fonts.board_small)
+        self.text.set_board_radius(self.layout.r)
+        n = self.board.n
+        layout = self.layout
+        self._grid_key = None
+        self._grid = None
+        self.polygons = {
+            (col, row): self.projection.poly(layout.origin_x, layout.origin_y, layout.r, col - 1, row - 1)
+            for col, row in self.board.legal_cells()
+        }
+        borders = Y_BORDER_SPECS if self.board.game_type == GameType.Y else HEX_BORDER_SPECS
+        self.border_lines = []
+        for border in borders:
+            for i in range(n):
+                x, y = border.edge_cell(i, n)
+                points = self.polygons[x + 1, y + 1]
+                for a, b in border.corner_pairs:
+                    self.border_lines.append((border.color, points[a], points[b]))
+
+        # The outer ring rejects near misses. Row order breaks distance ties.
+        self.hit_centers = [
+            (*self.center(col - 1, row - 1), (col, row))
+            for row in range(n + 2) for col in range(n + 2)
+        ]
         match self.board.game_type:
             case GameType.HEX:
                 caption = f"Hex {self.board.n}x{self.board.n}"
@@ -553,39 +532,18 @@ class GuiRenderer:
             self.layout.origin_x, self.layout.origin_y, self.layout.r, ax, ay
         )
 
-    def corner(self, ax: int, ay: int, i: int) -> Tuple[int, int]:
-        return self.projection.corner(
-            self.layout.origin_x, self.layout.origin_y, self.layout.r, ax, ay, i
-        )
-
-    def poly(self, ax: int, ay: int) -> List[Tuple[int, int]]:
-        return self.projection.poly(
-            self.layout.origin_x, self.layout.origin_y, self.layout.r, ax, ay
-        )
-
     def pixel_to_cell(self, mx: int, my: int) -> Optional[Tuple[int, int]]:
-        if my < HUD_H:
+        if my < HUD_H or mx >= self.layout.board_px_w:
             return None
-        if mx >= self.layout.board_px_w:
-            return None
-        best: Optional[Tuple[int, int]] = None
-        best_d2 = 10**18
-        for row in range(0, self.board.n + 2):
-            for col in range(0, self.board.n + 2):
-                ax, ay = col - 1, row - 1
-                cx, cy = self.center(ax, ay)
-                dx = mx - cx
-                dy = my - cy
-                d2 = dx * dx + dy * dy
-                if d2 < best_d2:
-                    best_d2 = d2
-                    best = (col, row)
-        if best is None:
-            return None
-        col, row = best
-        if self.board.in_bounds(col, row):
-            return best
-        return None
+        best = None
+        best_d2 = math.inf
+        for cx, cy, cell in self.hit_centers:
+            dx, dy = mx - cx, my - cy
+            d2 = dx * dx + dy * dy
+            if d2 < best_d2:
+                best_d2 = d2
+                best = cell
+        return best if best and self.board.in_bounds(*best) else None
 
     def get_display_pv(
         self,
@@ -621,6 +579,13 @@ class GuiRenderer:
         analysis: AnalysisSnapshot,
         show_prior: bool,
     ) -> None:
+        candidates = self.session.analysis.candidate_selection.candidates
+        key = (self.board.rev, show_prior, analysis, frozenset(candidates))
+        same_grid = key == self._grid_key
+        if same_grid and self._grid is not None:
+            self.screen.blit(self._grid, (0, HUD_H))
+            return
+
         top_cell, top_visits = analysis.top_move
         visits_map: dict[Tuple[int, int], int] = {}
         winrate_map: dict[Tuple[int, int], float] = {}
@@ -637,7 +602,7 @@ class GuiRenderer:
                 winrate_map[(r.col, r.row)] = r.winrate
             if r.prior is not None:
                 prior_map[(r.col, r.row)] = r.prior
-        if self.session.analysis.candidate_selection.candidates:
+        if candidates:
             candidate_wr_map = {
                 (r.col, r.row): r.winrate
                 for r in analysis.candidates
@@ -647,50 +612,52 @@ class GuiRenderer:
         denom = math.log(max(2, top_visits))
         max_prior = max(prior_map.values()) if prior_map else None
 
-        for row in range(1, self.board.n + 1):
-            for col in range(1, self.board.n + 1):
-                if not self.board.in_bounds(col, row):
-                    continue
-                ax, ay = col - 1, row - 1
-                occ = self.board.get(col, row)
+        for (col, row), pts in self.polygons.items():
+            occ = self.board.get(col, row)
 
-                if occ < 0:
-                    if show_prior:
-                        pr = prior_map.get((col, row))
-                        if pr is None:
-                            fill = BOARD_EMPTY
-                        else:
-                            t = clamp01(pr) ** 0.9
-                            fill = lerp_rgb(ANALYSIS_LOW, ANALYSIS_HIGH, t)
-                            if max_prior is not None and pr >= max_prior - 0.001:
-                                fill = ANALYSIS_BEST
-                    elif (col, row) in self.session.analysis.candidate_selection.candidates:
-                        cand_wr = candidate_wr_map.get((col, row))
-                        if cand_wr is None:
-                            fill = CANDIDATE_UNKNOWN
-                        else:
-                            t = clamp01(cand_wr) ** 0.9
-                            fill = lerp_rgb(CANDIDATE_LOW, CANDIDATE_HIGH, t)
+            if occ < 0:
+                if show_prior:
+                    pr = prior_map.get((col, row))
+                    if pr is None:
+                        fill = BOARD_EMPTY
                     else:
-                        v = visits_map.get((col, row))
-                        wr = winrate_map.get((col, row))
-                        if v is None or wr is None:
-                            fill = BOARD_EMPTY
-                        else:
-                            t = 0.0 if denom <= 0 else (math.log(max(1, v)) / denom)
-                            t = clamp01(t) ** 1.1
-                            wr_bias = (wr - 0.5) * 2.0
-                            t = clamp01(t + 0.35 * wr_bias)
-                            fill = lerp_rgb(ANALYSIS_LOW, ANALYSIS_HIGH, t)
-
-                            if top_cell is not None and (col, row) == top_cell:
-                                fill = ANALYSIS_BEST
+                        t = clamp01(pr) ** 0.9
+                        fill = lerp_rgb(ANALYSIS_LOW, ANALYSIS_HIGH, t)
+                        if max_prior is not None and pr >= max_prior - 0.001:
+                            fill = ANALYSIS_BEST
+                elif (col, row) in candidates:
+                    cand_wr = candidate_wr_map.get((col, row))
+                    if cand_wr is None:
+                        fill = CANDIDATE_UNKNOWN
+                    else:
+                        t = clamp01(cand_wr) ** 0.9
+                        fill = lerp_rgb(CANDIDATE_LOW, CANDIDATE_HIGH, t)
                 else:
-                    fill = RED if occ == int(Side.RED) else BLUE
+                    v = visits_map.get((col, row))
+                    wr = winrate_map.get((col, row))
+                    if v is None or wr is None:
+                        fill = BOARD_EMPTY
+                    else:
+                        t = 0.0 if denom <= 0 else (math.log(max(1, v)) / denom)
+                        t = clamp01(t) ** 1.1
+                        wr_bias = (wr - 0.5) * 2.0
+                        t = clamp01(t + 0.35 * wr_bias)
+                        fill = lerp_rgb(ANALYSIS_LOW, ANALYSIS_HIGH, t)
 
-                pts = self.poly(ax, ay)
-                pygame.draw.polygon(self.screen, fill, pts, 0)
-                pygame.draw.polygon(self.screen, LINE, pts, 1)
+                        if top_cell is not None and (col, row) == top_cell:
+                            fill = ANALYSIS_BEST
+            else:
+                fill = RED if occ == int(Side.RED) else BLUE
+
+            pygame.draw.polygon(self.screen, fill, pts, 0)
+            pygame.draw.polygon(self.screen, LINE, pts, 1)
+
+        # Wait for a second draw of the same grid so navigation never copies it.
+        self._grid = None
+        if same_grid:
+            area = (0, HUD_H, self.layout.board_px_w, self.layout.board_px_h - HUD_H)
+            self._grid = self.screen.subsurface(area).copy()
+        self._grid_key = key
 
     def draw_next_future_outline(self) -> None:
         mv = self.core.next_mainline_move()
@@ -700,8 +667,7 @@ class GuiRenderer:
             if coords is not None:
                 col, row = coords
                 if self.board.is_empty(col, row):
-                    ax, ay = col - 1, row - 1
-                    pts = self.poly(ax, ay)
+                    pts = self.polygons[col, row]
                     colr = RED if self.core.current_side() == Side.RED else BLUE
                     pygame.draw.polygon(self.screen, colr, pts, thickness)
 
@@ -712,8 +678,7 @@ class GuiRenderer:
             col, row = coords
             if not self.board.is_empty(col, row):
                 continue
-            ax, ay = col - 1, row - 1
-            pts = self.poly(ax, ay)
+            pts = self.polygons[col, row]
             colr = lerp_rgb(RED if mv.side == Side.RED else BLUE, BOARD_EMPTY, 0.5)
             pygame.draw.polygon(self.screen, colr, pts, thickness)
 
@@ -723,7 +688,6 @@ class GuiRenderer:
             return
         last_idx = len(history) - 1
         if show_all:
-            number_tint = 0.45
             for idx, mv in enumerate(history):
                 coords = self.core.move_coords(mv)
                 if coords is None:
@@ -736,8 +700,7 @@ class GuiRenderer:
                 if idx == last_idx or swap_active_here:
                     colr = TEXT_ON_DARK
                 else:
-                    base = RED if mv.side == Side.RED else BLUE
-                    colr = lerp_rgb(base, TEXT_ON_DARK, number_tint)
+                    colr = MOVE_NUMBER_COLORS[mv.side]
                 self.text.board.blit_center(txt, colr, cx, cy)
             return
 
@@ -753,38 +716,8 @@ class GuiRenderer:
         pygame.draw.circle(self.screen, BOARD_EMPTY, (int(cx), int(cy)), dot_r, 0)
 
     def draw_borders(self) -> None:
-        thickness = 4
-        match self.board.game_type:
-            case GameType.Y:
-                for corner_pairs, edge_cell in Y_BORDER_SPECS:
-                    for i in range(self.board.n):
-                        ax, ay = edge_cell(i, self.board.n)
-                        for c1, c2 in corner_pairs:
-                            pygame.draw.line(
-                                self.screen,
-                                Y_SIDE,
-                                self.corner(ax, ay, c1),
-                                self.corner(ax, ay, c2),
-                                thickness,
-                            )
-                return
-            case GameType.HEX:
-                pass
-            case _:
-                raise AssertionError(f"Unhandled game type: {self.board.game_type}")
-
-        for border in self.projection.border_sides():
-            color = RED if border.side == Side.RED else BLUE
-            for i in range(self.board.n):
-                ax, ay = border.edge_cell(i, self.board.n)
-                for c1, c2 in border.corner_pairs:
-                    pygame.draw.line(
-                        self.screen,
-                        color,
-                        self.corner(ax, ay, c1),
-                        self.corner(ax, ay, c2),
-                        thickness,
-                    )
+        for color, start, end in self.border_lines:
+            pygame.draw.line(self.screen, color, start, end, 4)
 
     def draw_side_coords(self) -> None:
         col_color = TEXT_MUTED
@@ -801,8 +734,7 @@ class GuiRenderer:
             self.text.board.blit_center(txt, row_color, cx, cy)
 
     def draw_ghost_cell(self, cell: Tuple[int, int], side: Side) -> None:
-        ax, ay = cell[0] - 1, cell[1] - 1
-        pts = self.poly(ax, ay)
+        pts = self.polygons[cell]
         base = RED if side == Side.RED else BLUE
         ghost = lerp_rgb(base, BOARD_EMPTY, 0.5)
         pygame.draw.polygon(self.screen, ghost, pts, 0)
@@ -868,13 +800,13 @@ class GuiRenderer:
                 continue
 
             gap = 1
-            surf1, rect1 = self.text.board.font.render(wr, fgcolor=TEXT_ON_LIGHT)
-            surf2, rect2 = self.text.board.font.render(vv, fgcolor=TEXT_ON_LIGHT)
+            surf1, rect1 = self.text.board.render(wr, fgcolor=TEXT_ON_LIGHT)
+            surf2, rect2 = self.text.board.render(vv, fgcolor=TEXT_ON_LIGHT)
             # Empty text has different measured and rendered heights in FreeType.
             if not wr:
-                rect1 = self.text.board.font.get_rect(wr)
+                rect1 = self.text.board.get_rect(wr)
             if not vv:
-                rect2 = self.text.board.font.get_rect(vv)
+                rect2 = self.text.board.get_rect(vv)
             total_h = rect1.height + gap + rect2.height
             top = cy - total_h / 2
             x1 = cx - rect1.width / 2
@@ -947,8 +879,8 @@ class GuiRenderer:
                 pygame.draw.circle(self.screen, RED, (cx, cy), GRAPH_DOT_RADIUS, 0)
 
                 label = fmt_wr_or_elo(point[3], show_elo)
-                label_rect = self.text.hud_small.font.get_rect(label)
-                line_h = self.text.hud_small.font.get_sized_height()
+                label_rect = self.text.hud_small.get_rect(label)
+                line_h = self.text.hud_small.height
                 lx = cx + GRAPH_LABEL_PAD
                 ly = cy - line_h / 2
                 if lx + label_rect.width > rect.right - GRAPH_EDGE_PAD:
@@ -991,20 +923,26 @@ class GuiRenderer:
         return fallback
 
     def get_eval_graph_data(self) -> tuple[tuple[Move, ...], tuple[bytes, ...]]:
-        sig = (self.board.n, self.board.rev, tuple(self.core.mainline_tail_moves()))
+        # Crossing a swap rewrites the opening even on the same line.
+        tree = self.session.tree
+        leaf = tree.cursor
+        while leaf.preferred_child is not None:
+            leaf = leaf.preferred_child
+        sig = (tree, leaf.id, self.core.swap_active())
         if self._eval_graph_sig != sig or self._eval_graph_data is None:
             graph_data = self.core.build_eval_graph_data()
             self._eval_graph_sig = sig
             self._eval_graph_data = (graph_data.moves, graph_data.prefix_keys)
         return self._eval_graph_data
 
-    def get_movelist_view(self):
-        tree = self.core.session.tree
-        # Structural edits replace the tree; navigation changes its cursor.
-        sig = (tree, tree.cursor.id)
-        if self._movelist_sig != sig or self._movelist_view is None:
-            self._movelist_sig = sig
+    def get_movelist_view(self) -> MovelistView:
+        tree = self.session.tree
+        if self._movelist_tree is not tree:
+            self._movelist_tree = tree
             self._movelist_view = self.core.build_movelist_view()
+        elif self._movelist_cursor is not tree.cursor:
+            self._movelist_view.focus(tree)
+        self._movelist_cursor = tree.cursor
         return self._movelist_view
 
     @staticmethod
@@ -1016,30 +954,6 @@ class GuiRenderer:
         start = focus_row - (max_lines // 2)
         return max(0, min(start, total_rows - max_lines))
 
-    @staticmethod
-    def _movelist_left_col(rows, focus_row: int, cursor_ply: int, visible_cols: int) -> int:
-        if cursor_ply <= 0 or not (0 <= focus_row < len(rows)):
-            return 0
-        active_cell = next((cell for cell in rows[focus_row].cells if cell.played), None)
-        if active_cell is None:
-            return 0
-
-        active_lane = active_cell.column
-        lane_end = active_lane + len(active_cell.label)
-        max_end = lane_end
-        for row in rows:
-            for cell in row.cells:
-                cell_end = cell.column + len(cell.label)
-                if cell_end > max_end:
-                    max_end = cell_end
-                if cell.column == active_lane and cell_end > lane_end:
-                    lane_end = cell_end
-        max_left = max(0, max_end - visible_cols)
-        return min(
-            max(0, lane_end - visible_cols),
-            max_left,
-        )
-
     def _movelist_layout(self, ui: UiStateLike) -> tuple[pygame.Rect, list[MovelistItem]]:
         x0 = self.layout.board_px_w
         pad = 12
@@ -1048,12 +962,11 @@ class GuiRenderer:
         view = self.get_movelist_view()
         rows = view.rows
         total_rows = len(rows)
-        cursor_ply = self.core.current_ply()
 
-        line_h = self.fonts.movelist_font.get_sized_height() + 4
-        text_h = self.text.movelist.font.get_rect("0").height
+        line_h = self.text.movelist.height + 4
+        text_h = self.text.movelist.get_rect("0").height
         hit_offset_y = (text_h - line_h) // 2
-        io_line_h = self.text.line_io + 2
+        io_line_h = self.text.io.height + 2
         io_max_lines = 30
         io_panel_h = (io_line_h * io_max_lines) + 10
         graph_rect = self.eval_graph_rect(ui)
@@ -1063,26 +976,24 @@ class GuiRenderer:
 
         start = self._movelist_start_row(view.focus_row, total_rows, max_lines)
         end = min(total_rows, start + max_lines)
-        space_w = self.text.movelist.font.get_rect(" ").width
-        gutter_w = self.text.movelist.font.get_rect(f"{total_rows}.").width if total_rows else 0
+        space_w = self.text.movelist.get_rect(" ").width
+        gutter_w = self.text.movelist.get_rect(f"{total_rows}.").width if total_rows else 0
         content_x = x0 + pad + gutter_w + MOVELIST_GUTTER_GAP
         content_right = x0 + PANEL_W - pad
         content_w = max(1, content_right - content_x)
         visible_cols = max(1, content_w // max(1, space_w))
-        left_col = self._movelist_left_col(rows, view.focus_row, cursor_ply, visible_cols)
+        left_col = 0
+        if view.path:
+            column = view.path[-1].column
+            left_col = max(0, column + view.widths[column] - visible_cols)
         scroll_px = left_col * space_w
         content_clip_rect = pygame.Rect(x0 + pad, 0, PANEL_W - (2 * pad), io_top)
-        column_widths: dict[int, int] = {}
-        for row in rows:
-            for cell in row.cells:
-                column_widths[cell.column] = max(column_widths.get(cell.column, 0), len(cell.label))
         items: list[MovelistItem] = []
         for row in rows[start:end]:
             if scroll_px < gutter_w:
                 ply_label = f"{row.ply}."
-                ply_w = self.text.movelist.font.get_rect(ply_label).width
+                ply_w = self.text.movelist.get_rect(ply_label).width
                 first_node = next((cell.node for cell in row.cells if cell.column == 0), None)
-                # Keep ply labels aligned with horizontally scrolled movelist rows.
                 ply_rect = pygame.Rect(x0 + pad + gutter_w - ply_w - scroll_px, y, ply_w, line_h)
                 items.append(
                     MovelistItem(
@@ -1108,13 +1019,13 @@ class GuiRenderer:
                     MovelistItem(
                         label=cell.label,
                         color=color,
-                        rect=pygame.Rect(cx, y, self.text.movelist.font.get_rect(cell.label).width, line_h),
+                        rect=pygame.Rect(cx, y, self.text.movelist.get_rect(cell.label).width, line_h),
                         node=cell.node,
                         # Split the one-character gap evenly between fixed columns.
                         hit_rect=pygame.Rect(
                             cx - space_w // 2,
                             y + hit_offset_y,
-                            (column_widths[cell.column] + 1) * space_w,
+                            (view.widths[cell.column] + 1) * space_w,
                             line_h,
                         ),
                     )
@@ -1150,7 +1061,7 @@ class GuiRenderer:
         self.screen.set_clip(prior_clip)
 
         io_top = clip.bottom
-        io_line_h = self.text.line_io + 2
+        io_line_h = self.text.io.height + 2
         io_max_lines = 30
         graph_rect = self.eval_graph_rect(ui)
         if ui.show_engine_debug:
@@ -1232,7 +1143,7 @@ class GuiRenderer:
     def draw_top_right_status(self, ui: UiStateLike) -> None:
         awrn = f"{self.session.analysis.wide_root_noise:.2f}".rstrip("0").rstrip(".")
         awrn_text = f"AWRN {awrn}"
-        awrn_w = self.fonts.hud_small.get_rect(awrn_text).width
+        awrn_w = self.text.hud_small.get_rect(awrn_text).width
         awrn_x = max(12, self.layout.board_px_w - awrn_w - 12)
         self.text.hud_small.blit_line(awrn_text, TEXT_MUTED, awrn_x, 10)
         vps_suffix = " visits/s"
@@ -1246,9 +1157,9 @@ class GuiRenderer:
             vps_text = f"{engine_tag}{fmt_visits(int(ui.speed_vps))}{vps_suffix}"
         else:
             vps_text = f"{engine_tag}–{vps_suffix}"
-        vps_w = self.fonts.hud_small.get_rect(vps_text).width
+        vps_w = self.text.hud_small.get_rect(vps_text).width
         vps_x = max(12, self.layout.board_px_w - vps_w - 12)
-        vps_y = 10 + self.text.line_hud_small + 2
+        vps_y = 10 + self.text.hud_small.height + 2
         self.text.hud_small.blit_line(vps_text, TEXT_MUTED, vps_x, vps_y)
 
     def draw_help_overlay(self) -> None:
@@ -1279,9 +1190,9 @@ class GuiRenderer:
         ]
         pad = 8
         gap = 2
-        surfs = [self.fonts.hud_small.render(text, fgcolor=TEXT_ON_LIGHT)[0] for _kind, text in rows]
+        surfs = [self.text.hud_small.render(text, fgcolor=TEXT_ON_LIGHT)[0] for _kind, text in rows]
         w = max(s.get_width() for s in surfs)
-        line_h = self.text.line_hud_small
+        line_h = self.text.hud_small.height
         header_gap = 6
         header_count = sum(1 for kind, _text in rows if kind == "header")
         h = line_h * len(rows) + gap * max(0, len(rows) - 1) + header_gap * header_count
@@ -1310,28 +1221,17 @@ class GuiRenderer:
         pv = self.get_display_pv(hover_cell, analysis)
         show_pv = self.should_show_pv(pv)
         pv_cells = set(pv[1:]) if show_pv else None
-        drag_target = None
-        drag_side = None
-        drag_source = None
-        history = self.core.applied_history()
-        if ui.drag_move and ui.drag_move_from is not None and ui.drag_move_idx is not None:
-            if 0 <= ui.drag_move_idx < len(history):
-                drag_side = history[ui.drag_move_idx].side
-                drag_source = ui.drag_move_from
-                if (
-                    hover_cell is not None
-                    and hover_cell != ui.drag_move_from
-                    and self.board.is_empty(*hover_cell)
-                ):
-                    drag_target = hover_cell
         self.draw_grid_and_stones(analysis, show_prior)
         if show_pv and pv is not None:
             self.draw_pv_ghosts(pv, self.core.current_side())
-        if drag_side is not None:
-            if drag_source is not None:
-                self.draw_ghost_cell(drag_source, drag_side)
-            if drag_target is not None:
-                self.draw_ghost_cell(drag_target, drag_side)
+        drag = ui.drag_move
+        drag_target = None
+        if drag is not None and drag.board_rev == self.board.rev:
+            side = self.core.applied_history()[drag.index].side
+            self.draw_ghost_cell(drag.source, side)
+            if hover_cell is not None and self.board.is_empty(*hover_cell):
+                drag_target = hover_cell
+                self.draw_ghost_cell(drag_target, side)
         self.draw_next_future_outline()
         if drag_target is None and hover_cell is not None and self.board.is_empty(*hover_cell) and not show_pv:
             ax, ay = hover_cell[0] - 1, hover_cell[1] - 1

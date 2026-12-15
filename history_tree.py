@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from array import array
 from dataclasses import dataclass, field
 from typing import Optional, Sequence
 
@@ -28,6 +29,28 @@ class HistoryNode:
         child.parent = None
         return True
 
+
+@dataclass(slots=True)
+class TreeSnapshot:
+    moves: list[Move]
+    ids: list[int]
+    parents: array
+    cursor: int
+    next_id: int
+
+    def restore(self) -> MoveTree:
+        tree = MoveTree()
+        nodes = [tree.root]
+        for move, node_id, index in zip(self.moves, self.ids, self.parents):
+            parent = nodes[index]
+            child = HistoryNode(node_id, move, parent)
+            parent.children.append(child)
+            nodes.append(child)
+        tree.cursor = nodes[self.cursor]
+        tree._next_id = self.next_id
+        return tree
+
+
 class MoveTree:
     def __init__(self) -> None:
         self.root = HistoryNode(id=0, move=None)
@@ -39,21 +62,21 @@ class MoveTree:
         self.cursor = self.root
         self._next_id = 1
 
-    def clone(self) -> "MoveTree":
-        out = MoveTree()
-        out.root = HistoryNode(id=self.root.id, move=self.root.move, parent=None)
-        id_to_new: dict[int, HistoryNode] = {out.root.id: out.root}
-        stack: list[tuple[HistoryNode, HistoryNode]] = [(self.root, out.root)]
-        while stack:
-            src, dst = stack.pop()
-            for child in src.children:
-                new_child = HistoryNode(id=child.id, move=child.move, parent=dst)
-                dst.children.append(new_child)
-                id_to_new[new_child.id] = new_child
-                stack.append((child, new_child))
-        out.cursor = id_to_new[self.cursor.id]
-        out._next_id = self._next_id
-        return out
+    def snapshot(self) -> TreeSnapshot:
+        snapshot = TreeSnapshot([], [], array("I"), 0, self._next_id)
+        nodes = [self.root]
+        for index, parent in enumerate(nodes):
+            if parent is self.cursor:
+                snapshot.cursor = index
+            for child in parent.children:
+                nodes.append(child)
+                snapshot.moves.append(child.move)
+                snapshot.ids.append(child.id)
+                snapshot.parents.append(index)
+        return snapshot
+
+    def clone(self) -> MoveTree:
+        return self.snapshot().restore()
 
     def signature(self) -> tuple:
         tokens: list[tuple[Optional[Move], int]] = []

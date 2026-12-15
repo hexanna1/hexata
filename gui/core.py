@@ -32,7 +32,7 @@ class MovelistCell:
     column: int
     label: str
     side: Side
-    played: bool
+    played: bool = False
 
 
 @dataclass(slots=True)
@@ -44,13 +44,20 @@ class MovelistRow:
 @dataclass(slots=True)
 class MovelistView:
     rows: tuple[MovelistRow, ...]
-    focus_row: int
+    widths: dict[int, int]
+    by_id: dict[int, MovelistCell]
+    path: list[MovelistCell]
 
+    def focus(self, tree: MoveTree) -> None:
+        for cell in self.path:
+            cell.played = False
+        self.path = [self.by_id[node.id] for node in tree.current_path_nodes()]
+        for cell in self.path:
+            cell.played = True
 
-@dataclass(slots=True)
-class _MovelistPlacement:
-    row: int
-    cell: MovelistCell
+    @property
+    def focus_row(self) -> int:
+        return max(0, len(self.path) - 1)
 
 
 @dataclass(slots=True)
@@ -68,6 +75,7 @@ class GuiCore(GuiCoreAnalysisMixin):
         analyze_interval_cs: int = DEFAULT_ANALYZE_INTERVAL_CS,
     ) -> None:
         self.board = board
+        self._key_rev = None
         self.engine = engine
         self.analyze_interval_cs = analyze_interval_cs
         if engine.game_type != board.game_type:
@@ -104,12 +112,7 @@ class GuiCore(GuiCoreAnalysisMixin):
     # -------------------- edit history --------------------
     def _take_edit_snapshot(self) -> EditSnapshot:
         selection = self.session.analysis.candidate_selection
-        # Candidates are position-local and undo/redo restores them with the board.
-        # The caller replaces the live tree, transferring this instance to the stack.
-        return (
-            self.session.tree,
-            tuple(sorted(selection.candidates)),
-        )
+        return self.session.tree.snapshot(), tuple(sorted(selection.candidates))
 
     def _rebuild_board_from_moves(self, moves: Sequence[Move]) -> None:
         self.board.clear()
@@ -180,8 +183,7 @@ class GuiCore(GuiCoreAnalysisMixin):
         with self.lifecycle.position_change():
             self._install_position(self.session.tree, cursor=cursor)
 
-    def _commit_edit(self, tree: MoveTree) -> None:
-        before = self._take_edit_snapshot()
+    def _commit_edit(self, tree: MoveTree, before: EditSnapshot) -> None:
         with self.lifecycle.position_change():
             self._install_position(tree)
         self.session.edit_undo.append(before)
@@ -205,16 +207,17 @@ class GuiCore(GuiCoreAnalysisMixin):
             self.session.edit_redo.clear()
 
     def _edit_tree(self, edit: Callable[[MoveTree], bool]) -> bool:
-        tree = self.session.tree.clone()
+        before = self._take_edit_snapshot()
+        tree = before[0].restore()
         if not edit(tree):
             return False
-        self._commit_edit(tree)
+        self._commit_edit(tree, before)
         return True
 
     def _restore_edit_state(self, snap: EditSnapshot) -> None:
         tree, candidates = snap
         with self.lifecycle.position_change():
-            self._install_position(tree, candidates=candidates)
+            self._install_position(tree.restore(), candidates=candidates)
 
     def undo_edit(self) -> bool:
         if not self.session.edit_undo:
@@ -523,77 +526,43 @@ class GuiCore(GuiCoreAnalysisMixin):
             lambda tree: tree.delete_cursor_node(),
         )
 
-    @staticmethod
-    def _play_move_into_tree(tree: MoveTree, mv: Move) -> bool:
-        next_mv = tree.next_mainline_move()
-        if next_mv == mv:
-            return tree.step_forward()
-        if tree.find_child(tree.cursor, mv) is not None:
-            return tree.follow_child(mv)
-        tree.add_or_select_child(mv)
-        return True
+    def _play_line(self, moves: Sequence[Move]) -> bool:
+        def play(tree: MoveTree) -> bool:
+            probe = self.board.copy()
+            start = tree.cursor
+            for move in moves:
+                if not probe.apply_move(move):
+                    break
+                tree.add_or_select_child(move)
+            return tree.cursor is not start
 
-    def _current_side_for_tree(self, tree: MoveTree) -> Side:
-        moves = tree.current_path_moves()
-        return Side.RED if not moves else self.flip_side(moves[-1].side)
+        return self._edit_tree(play)
 
     def try_play_moves(self, moves: Sequence[Tuple[int, int]]) -> bool:
-        if not moves:
+        if not moves or not self.board.is_empty(*moves[0]):
             return False
-        if not self.board.is_empty(*moves[0]):
-            return False
-
-        tree = self.session.tree.clone()
-        probe = self.board.copy()
-        did = False
+        side = self.current_side()
+        line = []
         for col, row in moves:
-            side = self._current_side_for_tree(tree)
-            mv = Move.place(side=side, col=col, row=row)
-            if not probe.apply_move(mv) or not self._play_move_into_tree(tree, mv):
-                break
-            did = True
-        if not did:
-            return False
-        self._commit_edit(tree)
-        return True
+            line.append(Move.place(side, col, row))
+            side = self.flip_side(side)
+        return self._play_line(line)
 
     def try_play_move(self, col: int, row: int) -> bool:
         return self.try_play_moves([(col, row)])
 
     def can_swap_move(self) -> bool:
-        moves = self.current_path_moves()
-        if len(moves) != 1:
-            return False
-        first = moves[0]
-        if first.kind != MoveKind.PLACE:
-            return False
-        if first.side != Side.RED:
-            return False
-        return self.current_side() == Side.BLUE
+        moves = self.applied_history()
+        return len(moves) == 1 and moves[0].kind == MoveKind.PLACE and moves[0].side == Side.RED
 
     def try_pass_move(self) -> bool:
-        tree = self.session.tree.clone()
-        mv = Move.pass_(side=self._current_side_for_tree(tree))
-        probe = self.board.copy()
-        if not probe.apply_move(mv) or not self._play_move_into_tree(tree, mv):
-            return False
-        self._commit_edit(tree)
-        return True
-
-    def _swap_child_move(self) -> Move:
-        first = self.current_path_moves()[0]
-        return Move.swap(side=self.current_side(), col=first.col, row=first.row)
+        return self._play_line([Move.pass_(self.current_side())])
 
     def try_swap_move(self) -> bool:
         if not self.can_swap_move():
             return False
-        tree = self.session.tree.clone()
-        mv = self._swap_child_move()
-        probe = self.board.copy()
-        if not probe.apply_move(mv) or not self._play_move_into_tree(tree, mv):
-            return False
-        self._commit_edit(tree)
-        return True
+        first = self.applied_history()[0]
+        return self._play_line([Move.swap(self.current_side(), first.col, first.row)])
 
     def _update_swap_children_for_opening(self, node: HistoryNode, col: int, row: int) -> None:
         for child in node.children:
@@ -605,8 +574,9 @@ class GuiCore(GuiCoreAnalysisMixin):
         stack: list[tuple[HistoryNode, Board]] = [(node, board)]
         while stack:
             parent, parent_board = stack.pop()
-            for child in list(parent.children):
-                probe = parent_board.copy()
+            children = list(parent.children)
+            for i, child in enumerate(children, 1):
+                probe = parent_board if i == len(children) else parent_board.copy()
                 if not probe.apply_move(child.move):
                     parent.remove_child(child)
                     continue
@@ -629,7 +599,8 @@ class GuiCore(GuiCoreAnalysisMixin):
 
         target_col, target_row = (row, col) if idx == 0 and self.swap_transpose_active() else (col, row)
         new_move = Move.place(side=path_nodes[idx].move.side, col=target_col, row=target_row)
-        tree = self.session.tree.clone()
+        before = self._take_edit_snapshot()
+        tree = before[0].restore()
         cloned_path = tree.current_path_nodes()
         edit_node = cloned_path[idx]
         parent = edit_node.parent
@@ -642,8 +613,6 @@ class GuiCore(GuiCoreAnalysisMixin):
 
         edit_node.move = new_move
         if idx == 0:
-            # Move 1 also anchors swap children, so refresh their stored source
-            # coordinate before replaying descendants against the edited prefix.
             self._update_swap_children_for_opening(edit_node, target_col, target_row)
         edited_tail_moves = [node.move for node in cloned_path[idx + 1 :]]
         merge_root = edit_node
@@ -658,7 +627,7 @@ class GuiCore(GuiCoreAnalysisMixin):
                 break
             cursor = next_node
         tree.cursor = cursor
-        self._commit_edit(tree)
+        self._commit_edit(tree, before)
         return True
 
     def apply_pending_size(self) -> bool:
@@ -681,10 +650,6 @@ class GuiCore(GuiCoreAnalysisMixin):
         states = self._cache_key_states()
         keys = [self._append_cache_key(states, mv) for mv in past_moves]
         if future_moves:
-            # Eval-graph prefixes follow applied board history. Already-played moves
-            # come from the materialized path, and future moves are replayed from the
-            # current cursor so swap-transposed prefixes stay aligned with the
-            # positions the engine actually evaluates.
             probe = self.board.copy()
             for mv in future_moves:
                 if not probe.apply_move(mv):
@@ -698,26 +663,8 @@ class GuiCore(GuiCoreAnalysisMixin):
                 keys.append(self._append_cache_key(states, probe.history[-1]))
         return EvalGraphData(moves=tuple(moves), prefix_keys=tuple(keys))
 
-    def _make_movelist_cell(
-        self,
-        node: HistoryNode,
-        *,
-        current_path_ids: set[int],
-    ) -> MovelistCell:
-        mv = node.move
-        if mv is None:
-            raise AssertionError("History tree node missing move")
-        return MovelistCell(
-            node=node,
-            column=0,
-            label=self.move_to_label(mv),
-            side=mv.side,
-            played=node.id in current_path_ids,
-        )
-
     def _movelist_lane_offsets(self) -> dict[int, int]:
-        # Per-depth left/right edges suffice to pack siblings. Reuse a child's
-        # contour along single-child lines instead of copying its descendants.
+        # Pack siblings using only the left and right edges at each depth.
         contours: dict[int, deque[tuple[int, int]]] = {}
         offsets: dict[int, int] = {}
         stack: list[tuple[HistoryNode, bool]] = [(self.session.tree.root, False)]
@@ -731,11 +678,12 @@ class GuiCore(GuiCoreAnalysisMixin):
             packed: deque[tuple[int, int]] = deque()
             for child in current.children:
                 incoming = contours.pop(child.id)
-                shift = max((right - left for (_, right), (left, _) in zip(packed, incoming)), default=0)
-                offsets[child.id] = shift
                 if not packed:
+                    offsets[child.id] = 0
                     packed = incoming
                     continue
+                shift = max(right - left for (_, right), (left, _) in zip(packed, incoming))
+                offsets[child.id] = shift
                 merged: deque[tuple[int, int]] = deque()
                 for existing, added in zip_longest(packed, incoming):
                     if added is None:
@@ -750,45 +698,33 @@ class GuiCore(GuiCoreAnalysisMixin):
         return offsets
 
     def build_movelist_view(self) -> MovelistView:
-        current_path_ids = {node.id for node in self.session.tree.current_path_nodes()}
-        if not self.session.tree.root.children:
-            return MovelistView(rows=(), focus_row=0)
-
+        tree = self.session.tree
         offsets = self._movelist_lane_offsets()
-        placements: list[_MovelistPlacement] = []
-        stack = [(child, 0, offsets[child.id]) for child in reversed(self.session.tree.root.children)]
+        by_id: dict[int, MovelistCell] = {}
+        row_cells: list[list[MovelistCell]] = []
+        lane_widths: dict[int, int] = {}
+        stack = [(child, 0, offsets[child.id]) for child in reversed(tree.root.children)]
         while stack:
             node, row, lane = stack.pop()
-            cell = self._make_movelist_cell(node, current_path_ids=current_path_ids)
-            cell.column = lane
-            placements.append(_MovelistPlacement(row=row, cell=cell))
+            label = self.move_to_label(node.move)
+            cell = MovelistCell(node, lane, label, node.move.side)
+            by_id[node.id] = cell
+            if row == len(row_cells):
+                row_cells.append([])
+            row_cells[row].append(cell)
+            lane_widths[lane] = max(lane_widths.get(lane, 0), len(label))
             for child in reversed(node.children):
                 stack.append((child, row + 1, lane + offsets[child.id]))
-        lane_widths: dict[int, int] = {}
-        for placement in placements:
-            lane_widths[placement.cell.column] = max(
-                lane_widths.get(placement.cell.column, 0),
-                len(placement.cell.label),
-            )
-        lane_starts: dict[int, int] = {}
-        lane_x = 0
-        for lane in range(max(lane_widths, default=-1) + 1):
-            lane_starts[lane] = lane_x
-            lane_x += lane_widths.get(lane, 0) + 1
-        row_cells: dict[int, list[MovelistCell]] = {}
-        for placement in placements:
-            cell = placement.cell
-            cell.column = lane_starts[cell.column]
-            row_cells.setdefault(placement.row, []).append(cell)
 
-        rows = tuple(
-            MovelistRow(
-                ply=row + 1,
-                cells=tuple(sorted(row_cells.get(row, ()), key=lambda cell: cell.column)),
-            )
-            for row in range(max(row_cells) + 1)
-        )
-        return MovelistView(
-            rows=rows,
-            focus_row=max(0, self.current_ply() - 1),
-        )
+        lane_starts = {}
+        x = 0
+        for lane in range(max(lane_widths, default=-1) + 1):
+            lane_starts[lane] = x
+            x += lane_widths.get(lane, 0) + 1
+        for cell in by_id.values():
+            cell.column = lane_starts[cell.column]
+        widths = {lane_starts[lane]: width for lane, width in lane_widths.items()}
+        rows = tuple(MovelistRow(i, tuple(cells)) for i, cells in enumerate(row_cells, 1))
+        view = MovelistView(rows, widths, by_id, [])
+        view.focus(tree)
+        return view
