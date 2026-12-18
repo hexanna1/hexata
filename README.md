@@ -23,7 +23,7 @@ Most Hexata features are also available in the [online version](https://hexanna1
 - Install KataHex separately (engine binary, config, and model weights): [KataHex 20240812](https://github.com/hzyhhzy/KataGomo_fork/releases/tag/Hex_20240812)
 - Edit `config.ini` and set `[engine.hex.<name>].cmd` to point at your KataHex binary, config, and model.
   - Example format: `cmd = path/to/katahex gtp -config path/to/engine.cfg -model path/to/weights.bin.gz`
-  - To enable Y, add an `[engine.y.<name>]` profile using a compiled engine and the [Y weights](https://github.com/hexanna1/KataGomo/releases/tag/y-20260716).
+  - To enable Y, add an `[engine.y.<name>]` profile using a compiled engine and the [Y weights](https://github.com/hexanna1/katahex/releases/tag/y-20261217).
 - Run: `python3 main.py gui`
 
 ## Quick controls
