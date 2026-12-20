@@ -64,7 +64,12 @@ MIN_R = 4
 BASE_R = 24
 MAX_R = 38
 LABEL_PAD_K = 0.85
-PANEL_W = 230
+SIDEBAR_W = 230
+MOVELIST_TOP = 36
+MOVELIST_BOTTOM = 6
+BOTTOM_MIN_ROWS = 15
+BOTTOM_MAX_ROWS = 17
+IO_MAX_LINES = 30
 MOVELIST_GUTTER_GAP = 8
 DEFAULT_WIN_W = 1456
 DEFAULT_WIN_H = 808
@@ -79,7 +84,6 @@ GRAPH_DOT_RADIUS = 3
 GRAPH_HIT_RADIUS = 10
 GRAPH_LABEL_PAD = 6
 GRAPH_EDGE_PAD = 2
-GRAPH_PAD = 0
 GRAPH_ELO_CLAMP = 1000.0
 
 
@@ -175,12 +179,12 @@ class LayoutState:
     r: int
     origin_x: float
     origin_y: float
-    board_px_w: int
-    board_px_h: int
+    board: pygame.Rect
+    panel: pygame.Rect
 
     @property
     def window_size(self) -> Tuple[int, int]:
-        return self.board_px_w + PANEL_W, self.board_px_h
+        return self.panel.bottomright
 
 
 @dataclass(slots=True)
@@ -190,6 +194,9 @@ class MovelistItem:
     rect: pygame.Rect
     node: Optional[HistoryNode] = None
     hit_rect: Optional[pygame.Rect] = None
+
+
+TextParts = Iterable[Tuple[str, Tuple[int, int, int]]]
 
 
 class BaselineText:
@@ -208,17 +215,26 @@ class BaselineText:
         y = cy + self.baseline_offset - rect.y
         screen.blit(surf, (x, y))
 
-    def blit_line(self, text: str, color, x: float, y: float) -> float:
+    def blit_line(self, text: str, color, x: float, y: float) -> int:
         screen = pygame.display.get_surface()
         surf, rect = self.render(text, fgcolor=color)
         screen.blit(surf, (x, y + self.line_ref_y - rect.y))
         return surf.get_width()
+
+    def segments_width(self, parts: TextParts) -> int:
+        return sum(self.render(text, fgcolor=color)[0].get_width() for text, color in parts)
+
+    def blit_segments(self, parts: TextParts, x: int, y: int) -> int:
+        for text, color in parts:
+            x += self.blit_line(text, color, x, y)
+        return x
 
 
 class TextRenderer:
     def __init__(self) -> None:
         monospace = ["Menlo", "Consolas", "monospace"]
         self.movelist = BaselineText(pygame.freetype.SysFont(monospace, 14))
+        self.move_line_h = self.movelist.height + 4
         self.hud = BaselineText(pygame.freetype.Font(None, 20))
         self.hud_small = BaselineText(pygame.freetype.Font(None, 14))
         self.io = BaselineText(pygame.freetype.SysFont(monospace, 12), capacity=0)
@@ -302,13 +318,6 @@ class GuiRenderer:
         self.flags = flags
         self.projection = projection_for_orientation(board_orientation)
         self.screen = pygame.display.set_mode((DEFAULT_WIN_W, DEFAULT_WIN_H), flags)
-        self.layout = LayoutState(
-            r=BASE_R,
-            origin_x=0.0,
-            origin_y=0.0,
-            board_px_w=DEFAULT_WIN_W - PANEL_W,
-            board_px_h=DEFAULT_WIN_H,
-        )
         self.text = TextRenderer()
         self._eval_graph_sig: Optional[tuple] = None
         self._eval_graph_data: Optional[tuple[tuple[Move, ...], tuple[bytes, ...]]] = None
@@ -334,12 +343,6 @@ class GuiRenderer:
         self.projection = projection
         self.apply_window_size(*pygame.display.get_window_size())
 
-    def min_window_size(self) -> Tuple[int, int]:
-        layout_w, layout_h = self._current_layout_size(MIN_R)
-        win_w = int(layout_w + PANEL_W + 2 * BOARD_PAD)
-        win_h = int(layout_h + HUD_H + 2 * BOARD_PAD)
-        return win_w, win_h
-
     def _current_board_bounds(self, r: int) -> Tuple[float, float, float, float]:
         ends = (1, self.board.n)
         corners = ((x - 1, y - 1) for y in ends for x in ends if self.board.in_bounds(x, y))
@@ -354,36 +357,49 @@ class GuiRenderer:
         bounds_left, bounds_top, _right, _bottom = self._current_board_bounds(r)
         return left - bounds_left, top - bounds_top
 
+    def _layout(self, width: int, height: int) -> LayoutState:
+        unit_w, unit_h = self._current_layout_size(1)
+        overhead = MOVELIST_TOP + MOVELIST_BOTTOM
+        min_panel_h = overhead + BOTTOM_MIN_ROWS * self.text.move_line_h
+        max_panel_h = overhead + BOTTOM_MAX_ROWS * self.text.move_line_h
+
+        min_board_w = math.ceil(MIN_R * unit_w) + 2 * BOARD_PAD
+        min_board_h = math.ceil(MIN_R * unit_h) + 2 * BOARD_PAD + HUD_H
+        min_width = min_board_w + SIDEBAR_W
+        if height >= min_board_h + min_panel_h:
+            # A bottom panel can share the board's width. Leave space for both panes.
+            min_width = min(min_width, max(min_board_w, 2 * SIDEBAR_W))
+        width = max(width, min_width)
+        height = max(height, min_board_h)
+        usable_w = width - 2 * BOARD_PAD
+        usable_h = height - HUD_H - 2 * BOARD_PAD
+
+        side = int(min((usable_w - SIDEBAR_W) / unit_w, usable_h / unit_h, MAX_R))
+        bottom = min(usable_w / unit_w, (usable_h - min_panel_h) / unit_h, MAX_R)
+        board = pygame.Rect(0, HUD_H, width, height - HUD_H)
+        r = max(side, int(bottom))
+        if r > side:
+            # Use the unrounded fit to keep the divider moving smoothly.
+            panel_h = min(max_panel_h, round(usable_h - unit_h * bottom))
+            board.height -= panel_h
+            panel = pygame.Rect(0, board.bottom, width, panel_h)
+        else:
+            board.width -= SIDEBAR_W
+            panel = pygame.Rect(board.right, 0, SIDEBAR_W, height)
+
+        label_pad = LABEL_PAD_K * r
+        left = (board.width - unit_w * r) / 2 + label_pad
+        top = board.top + (board.height - unit_h * r) / 2 + label_pad
+        x, y = self._current_origin_for_board(left, top, r)
+        return LayoutState(r, x, y, board, panel)
+
     def apply_window_size(self, win_w: int, win_h: int) -> Tuple[int, int]:
-        min_w, min_h = self.min_window_size()
-        win_w = max(win_w, min_w)
-        win_h = max(win_h, min_h)
+        self.layout = layout = self._layout(win_w, win_h)
+        win_w, win_h = layout.window_size
         if (win_w, win_h) != pygame.display.get_window_size():
             self.screen = pygame.display.set_mode((win_w, win_h), self.flags)
-        self.layout.board_px_w = max(0, win_w - PANEL_W)
-        self.layout.board_px_h = win_h
-
-        usable_w0 = max(0.0, self.layout.board_px_w - 2 * BOARD_PAD)
-        usable_h0 = max(0.0, self.layout.board_px_h - HUD_H - 2 * BOARD_PAD)
-
-        denom_w, denom_h = self._current_layout_size(1)
-        r_w = usable_w0 / denom_w if denom_w > 0 else MIN_R
-        r_h = usable_h0 / denom_h if denom_h > 0 else MIN_R
-        self.layout.r = int(max(MIN_R, min(r_w, r_h, MAX_R)))
-
-        label_pad = LABEL_PAD_K * self.layout.r
-        layout_w, layout_h = self._current_layout_size(self.layout.r)
-        extra_w = max(0.0, usable_w0 - layout_w)
-        extra_h = max(0.0, usable_h0 - layout_h)
-        board_left = BOARD_PAD + label_pad + extra_w / 2
-        board_top = HUD_H + BOARD_PAD + label_pad + extra_h / 2
-        self.layout.origin_x, self.layout.origin_y = self._current_origin_for_board(
-            board_left, board_top, self.layout.r
-        )
-
-        self.text.set_board_radius(self.layout.r)
+        self.text.set_board_radius(layout.r)
         n = self.board.n
-        layout = self.layout
         self._grid_key = None
         self._grid = None
         self.polygons = {
@@ -518,7 +534,7 @@ class GuiRenderer:
         )
 
     def pixel_to_cell(self, mx: int, my: int) -> Optional[Tuple[int, int]]:
-        if my < HUD_H or mx >= self.layout.board_px_w:
+        if not self.layout.board.collidepoint(mx, my):
             return None
         best = None
         best_d2 = math.inf
@@ -568,7 +584,7 @@ class GuiRenderer:
         key = (self.board.rev, show_prior, analysis, frozenset(candidates))
         same_grid = key == self._grid_key
         if same_grid and self._grid is not None:
-            self.screen.blit(self._grid, (0, HUD_H))
+            self.screen.blit(self._grid, self.layout.board)
             return
 
         top_cell, top_visits = analysis.top_move
@@ -640,8 +656,7 @@ class GuiRenderer:
         # Wait for a second draw of the same grid so navigation never copies it.
         self._grid = None
         if same_grid:
-            area = (0, HUD_H, self.layout.board_px_w, self.layout.board_px_h - HUD_H)
-            self._grid = self.screen.subsurface(area).copy()
+            self._grid = self.screen.subsurface(self.layout.board).copy()
         self._grid_key = key
 
     def draw_next_future_outline(self) -> None:
@@ -800,14 +815,6 @@ class GuiRenderer:
             x2 = cx - rect2.width / 2
             self.screen.blit(surf2, (x2, top2))
 
-    def blit_segments(
-        self, x: int, y: int, parts: List[Tuple[str, Tuple[int, int, int]]], use_small: bool
-    ) -> None:
-        blit_line = self.text.hud_small.blit_line if use_small else self.text.hud.blit_line
-        cx = x
-        for txt, col in parts:
-            cx += blit_line(txt, col, cx, y)
-
     def draw_eval_graph(
         self,
         rect: pygame.Rect,
@@ -876,20 +883,24 @@ class GuiRenderer:
                     ly = rect.bottom - line_h - GRAPH_EDGE_PAD
                 self.text.hud_small.blit_line(label, RED, lx, ly)
 
-    def eval_graph_rect(self, ui: UiState) -> Optional[pygame.Rect]:
-        if ui.show_engine_debug:
-            return None
-        x0 = self.layout.board_px_w
-        graph_y = 10 + 26
-        graph_h = max(0, min(PANEL_W, self.screen.get_height() - graph_y))
-        if graph_h < GRAPH_MIN_HEIGHT:
-            return None
-        graph_top = self.screen.get_height() - graph_h - GRAPH_PAD
-        return pygame.Rect(x0, graph_top, PANEL_W, self.screen.get_height() - graph_top)
+    def _panel_rects(self, ui: UiState) -> tuple[pygame.Rect, pygame.Rect]:
+        """Move list and adjacent graph or engine log."""
+        moves = self.layout.panel.copy()
+        if moves.top:
+            width = min(moves.height, round(moves.width * 0.38))
+            moves.width -= width
+            return moves, pygame.Rect(moves.right, moves.top, width, moves.height)
+
+        height = (self.text.io.height + 2) * IO_MAX_LINES + 10 if ui.show_engine_debug else moves.width
+        # Keep the focused move and its neighbors visible in short windows.
+        available = moves.height - MOVELIST_TOP - MOVELIST_BOTTOM
+        height = min(height, max(GRAPH_MIN_HEIGHT, available - 3 * self.text.move_line_h))
+        moves.height -= height
+        return moves, pygame.Rect(moves.left, moves.bottom, moves.width, height)
 
     def eval_graph_ply_at(self, mx: int, my: int, ui: UiState) -> Optional[int]:
-        rect = self.eval_graph_rect(ui)
-        if rect is None or not rect.collidepoint(mx, my):
+        _, rect = self._panel_rects(ui)
+        if ui.show_engine_debug or not rect.collidepoint(mx, my):
             return None
         moves, prefix_keys = self.get_eval_graph_data()
         if not moves or rect.width <= 1:
@@ -938,32 +949,26 @@ class GuiRenderer:
         start = focus_row - (max_lines // 2)
         return max(0, min(start, total_rows - max_lines))
 
-    def _movelist_layout(self, ui: UiState) -> tuple[pygame.Rect, list[MovelistItem]]:
-        x0 = self.layout.board_px_w
+    def _movelist_layout(self, moves: pygame.Rect) -> tuple[pygame.Rect, list[MovelistItem]]:
+        x0 = moves.left
         pad = 12
-        y = 36
+        y = moves.top + MOVELIST_TOP
 
         view = self.get_movelist_view()
         rows = view.rows
         total_rows = len(rows)
 
-        line_h = self.text.movelist.height + 4
+        line_h = self.text.move_line_h
         text_h = self.text.movelist.get_rect("0").height
         hit_offset_y = (text_h - line_h) // 2
-        io_line_h = self.text.io.height + 2
-        io_max_lines = 30
-        io_panel_h = (io_line_h * io_max_lines) + 10
-        graph_rect = self.eval_graph_rect(ui)
-        graph_top = self.screen.get_height() if graph_rect is None else graph_rect.top
-        io_top = max(y, self.screen.get_height() - io_panel_h) if ui.show_engine_debug else graph_top
-        max_lines = max(0, (io_top - y - 6) // line_h)
+        max_lines = max(0, (moves.bottom - y - MOVELIST_BOTTOM) // line_h)
 
         start = self._movelist_start_row(view.focus_row, total_rows, max_lines)
         end = min(total_rows, start + max_lines)
         space_w = self.text.movelist.get_rect(" ").width
         gutter_w = self.text.movelist.get_rect(f"{total_rows}.").width if total_rows else 0
         content_x = x0 + pad + gutter_w + MOVELIST_GUTTER_GAP
-        content_right = x0 + PANEL_W - pad
+        content_right = moves.right - pad
         content_w = max(1, content_right - content_x)
         visible_cols = max(1, content_w // max(1, space_w))
         left_col = 0
@@ -971,7 +976,7 @@ class GuiRenderer:
             column = view.path[-1].column
             left_col = max(0, column + view.widths[column] - visible_cols)
         scroll_px = left_col * space_w
-        content_clip_rect = pygame.Rect(x0 + pad, 0, PANEL_W - (2 * pad), io_top)
+        content_clip_rect = moves.inflate(-2 * pad, 0)
         items: list[MovelistItem] = []
         for row in rows[start:end]:
             if scroll_px < gutter_w:
@@ -1018,10 +1023,10 @@ class GuiRenderer:
         return content_clip_rect, items
 
     def movelist_node_at(self, mx: int, my: int, ui: UiState) -> Optional[HistoryNode]:
-        if mx < self.layout.board_px_w:
+        moves, _ = self._panel_rects(ui)
+        if not moves.collidepoint(mx, my):
             return None
-        clip, items = self._movelist_layout(ui)
-        clip = clip.clip(self.screen.get_rect())
+        clip, items = self._movelist_layout(moves)
         if not clip.collidepoint(mx, my):
             return None
         for item in items:
@@ -1034,117 +1039,97 @@ class GuiRenderer:
         return None
 
     def draw_movelist_panel(self, ui: UiState) -> None:
-        x0 = self.layout.board_px_w
-        pygame.draw.rect(self.screen, SURFACE_PANEL, pygame.Rect(x0, 0, PANEL_W, self.screen.get_height()))
-        self.blit_segments(x0 + 12, 10, [("Moves", TEXT_ON_LIGHT)], use_small=False)
-        clip, items = self._movelist_layout(ui)
+        panel = self.layout.panel
+        move_rect, detail = self._panel_rects(ui)
+        pygame.draw.rect(self.screen, SURFACE_PANEL, panel)
+        self.text.hud.blit_line("Moves", TEXT_ON_LIGHT, panel.left + 12, panel.top + 10)
+        clip, items = self._movelist_layout(move_rect)
         prior_clip = self.screen.get_clip()
         self.screen.set_clip(clip)
         for item in items:
             self.text.movelist.blit_line(item.label, item.color, item.rect.x, item.rect.y)
-        self.screen.set_clip(prior_clip)
+        self.screen.set_clip(detail)
 
-        io_top = clip.bottom
-        io_line_h = self.text.io.height + 2
-        io_max_lines = 30
-        graph_rect = self.eval_graph_rect(ui)
         if ui.show_engine_debug:
-            io_rect = pygame.Rect(x0, io_top, PANEL_W, self.screen.get_height() - io_top)
-            pygame.draw.rect(self.screen, SURFACE_PANEL, io_rect)
-            pygame.draw.rect(self.screen, LINE, io_rect, 1)
-
-            io_y = io_top + 4
-            logs = self.core.engine.get_io_log(io_max_lines)
-            start_idx = max(0, len(logs) - io_max_lines)
-            for direction, msg, count in logs[start_idx:]:
+            pygame.draw.rect(self.screen, LINE, detail, 1)
+            io_y = detail.top + 4
+            line_h = self.text.io.height + 2
+            logs = self.core.engine.get_io_log(min(IO_MAX_LINES, (detail.height - 8) // line_h))
+            for direction, msg, count in logs:
                 prefix = ">>" if direction == "out" else "<<"
-                if count > 1:
-                    line = f"{prefix} {msg} ({count})"
-                else:
-                    line = f"{prefix} {msg}"
-                self.text.io.blit_line(line, TEXT_ON_LIGHT, x0 + 12, io_y)
-                io_y += io_line_h
-        elif graph_rect is not None:
+                line = f"{prefix} {msg}" + (f" ({count})" if count > 1 else "")
+                self.text.io.blit_line(line, TEXT_ON_LIGHT, detail.left + 12, io_y)
+                io_y += line_h
+        elif detail.height:
             moves, prefix_keys = self.get_eval_graph_data()
             self.draw_eval_graph(
-                graph_rect,
+                detail,
                 moves,
                 prefix_keys,
                 self.core.current_ply(),
                 ui.prefs.show_elo,
             )
 
-        pygame.draw.line(self.screen, LINE, (x0, 0), (x0, self.screen.get_height()), 1)
+        self.screen.set_clip(prior_clip)
+        edge = panel.topright if panel.top else panel.bottomleft
+        pygame.draw.line(self.screen, LINE, panel.topleft, edge)
 
-    def _hud_parts(self, ui: UiState, analysis: AnalysisSnapshot) -> List[Tuple[str, Tuple[int, int, int]]]:
+    def draw_hud(self, ui: UiState, analysis: AnalysisSnapshot) -> None:
         turn_side = self.core.current_side()
         turn_color = RED if turn_side == Side.RED else BLUE
         turn_name = "Red" if turn_side == Side.RED else "Blue"
-        analysis_txt = "ON" if self.session.analysis.enabled else "OFF"
-        analysis_color = TEXT_ON_LIGHT if self.session.analysis.enabled else TEXT_MUTED
-        parts: List[Tuple[str, Tuple[int, int, int]]] = [
-            ("Size: ", TEXT_ON_LIGHT),
-            (f"{self.board.n}", TEXT_ON_LIGHT),
-        ]
+        enabled = self.session.analysis.enabled
+        status = ("Analysis: ON", TEXT_ON_LIGHT) if enabled else ("Analysis: OFF", TEXT_MUTED)
+        size = str(self.board.n)
         if self.session.pending_size != self.board.n:
-            parts += [
-                ("  (pending ", TEXT_ON_LIGHT),
-                (f"{self.session.pending_size}", TEXT_ON_LIGHT),
-                (")", TEXT_ON_LIGHT),
-            ]
-        parts += [
-            ("   |   Turn: ", TEXT_ON_LIGHT),
+            size += f"  (pending {self.session.pending_size})"
+        state = [
+            (f"Size: {size}   |   Turn: ", TEXT_ON_LIGHT),
             (turn_name, turn_color),
             ("   |   ", TEXT_ON_LIGHT),
-            ("Analysis: ", analysis_color),
-            (analysis_txt, analysis_color),
+            status,
         ]
         display = analysis.best
+        best = []
         if display is not None:
-            best_label = "Batch: " if self.core.is_batch_analysis_active() else "Best: "
-            parts += [("   |   ", TEXT_ON_LIGHT), (best_label, TEXT_ON_LIGHT)]
-            coord = coord_to_human(display.col, display.row)
-            parts += [(coord, turn_color)]
+            label = "Batch: " if self.core.is_batch_analysis_active() else "Best: "
+            best = [(label, TEXT_ON_LIGHT), (coord_to_human(display.col, display.row), turn_color)]
             wr = fmt_wr_or_elo(display.winrate, ui.prefs.show_elo)
             if wr:
-                if ui.prefs.show_elo:
-                    parts += [(" ", TEXT_ON_LIGHT), (wr, TEXT_ON_LIGHT)]
-                else:
-                    parts += [(" ", TEXT_ON_LIGHT), (f"{wr}%", TEXT_ON_LIGHT)]
-            vv = fmt_visits(display.visits)
-            if vv:
-                parts += [(" ", TEXT_ON_LIGHT), (f"({vv})", TEXT_ON_LIGHT)]
-        return parts
+                best.append((" " + (wr if ui.prefs.show_elo else wr + "%"), TEXT_ON_LIGHT))
+            visits = fmt_visits(display.visits)
+            if visits:
+                best.append((f" ({visits})", TEXT_ON_LIGHT))
 
-    def draw_hud(self, ui: UiState, analysis: AnalysisSnapshot) -> None:
-        pygame.draw.rect(self.screen, SURFACE_BG, pygame.Rect(0, 0, self.screen.get_width(), HUD_H))
-        parts = self._hud_parts(ui, analysis)
-        self.blit_segments(12, 10, parts, use_small=False)
+        awrn = f"{self.session.analysis.wide_root_noise:.2f}".rstrip("0").rstrip(".")
+        engine = ""
+        if ui.has_multiple_engines and ui.current_engine_name:
+            name = ui.current_engine_name
+            engine = "[" + (name if len(name) <= 12 else name[:11] + "…") + "] "
+        speed = fmt_visits(int(ui.speed_vps)) if ui.speed_vps is not None else "–"
+
+        large, small = self.text.hud, self.text.hud_small
+        right = self.layout.board.width - 12
+        awrn_text = f"AWRN {awrn}"
+        vps_text = f"{engine}{speed} visits/s"
+        awrn_x = right - small.get_rect(awrn_text).width
+        vps_x = right - small.get_rect(vps_text).width
+
+        # Keep the best move visible ahead of the shortcut hints in narrow windows.
+        top = state + [("   |   ", TEXT_ON_LIGHT)] + best if best else state
 
         help_line = "space:analysis • ,:play best • +/-/enter:size • ?:help"
-        self.text.hud_small.blit_line(help_line, TEXT_ON_LIGHT, 12, 32)
+        lower = [(help_line if 24 + small.get_rect(help_line).width <= vps_x else "?:help", TEXT_ON_LIGHT)]
+        top_font = large if large.segments_width(top) + 24 <= awrn_x else small
+        if best and top_font is small and small.segments_width(top) + 24 > awrn_x:
+            top, lower = state, best
 
-    def draw_top_right_status(self, ui: UiState) -> None:
-        awrn = f"{self.session.analysis.wide_root_noise:.2f}".rstrip("0").rstrip(".")
-        awrn_text = f"AWRN {awrn}"
-        awrn_w = self.text.hud_small.get_rect(awrn_text).width
-        awrn_x = max(12, self.layout.board_px_w - awrn_w - 12)
-        self.text.hud_small.blit_line(awrn_text, TEXT_MUTED, awrn_x, 10)
-        vps_suffix = " visits/s"
-        engine_tag = ""
-        if ui.has_multiple_engines and ui.current_engine_name:
-            engine_name = ui.current_engine_name
-            if len(engine_name) > 12:
-                engine_name = engine_name[:11] + "…"
-            engine_tag = f"[{engine_name}] "
-        if ui.speed_vps is not None:
-            vps_text = f"{engine_tag}{fmt_visits(int(ui.speed_vps))}{vps_suffix}"
-        else:
-            vps_text = f"{engine_tag}–{vps_suffix}"
-        vps_w = self.text.hud_small.get_rect(vps_text).width
-        vps_x = max(12, self.layout.board_px_w - vps_w - 12)
-        vps_y = 10 + self.text.hud_small.height + 2
-        self.text.hud_small.blit_line(vps_text, TEXT_MUTED, vps_x, vps_y)
+        upper_end = top_font.blit_segments(top, 12, 10)
+        lower_end = small.blit_segments(lower, 12, 32)
+        if upper_end + 12 <= awrn_x:
+            small.blit_line(awrn_text, TEXT_MUTED, awrn_x, 10)
+        if lower_end + 12 <= vps_x:
+            small.blit_line(vps_text, TEXT_MUTED, vps_x, 12 + small.height)
 
     def draw_help_overlay(self) -> None:
         rows = [
@@ -1230,6 +1215,5 @@ class GuiRenderer:
         if not show_coords:
             self.draw_move_numbers(ui.prefs.show_move_numbers)
         self.draw_movelist_panel(ui)
-        self.draw_top_right_status(ui)
         if ui.show_help:
             self.draw_help_overlay()
